@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+*.log
+results/frames/
+results/teaser.mp4
+results/demo/

@@ -1,0 +1,93 @@
+"""Quasi-static reference solver: projected Newton on the discrete membrane energy.
+
+Element Hessians come from central differences of the analytic element gradient (6 DOFs/element,
+vectorised over elements) and are projected to PSD; a backtracking line search keeps J > 0.
+Same discrete energy as the XPBD solver, so it serves as the convergence reference (E1) and the
+Newton baseline (E3). Damage is staggered: solve with frozen damage, update, repeat.
+"""
+import numpy as np
+import scipy.sparse as sp
+from scipy.sparse.linalg import spsolve
+from .material import energy_parts
+
+
+class QS:
+    def __init__(self, X, T, A, pmat):
+        self.X, self.T, self.A, self.p = X, T, A, pmat
+        Dm = np.stack([X[T[:, 1]] - X[T[:, 0]], X[T[:, 2]] - X[T[:, 0]]], axis=2)
+        self.Dm_inv = np.linalg.inv(Dm)
+        self.area = 0.5 * np.abs(np.linalg.det(Dm))
+        dofs = np.stack([2 * T, 2 * T + 1], axis=2).reshape(-1, 6)  # [x0,y0,x1,y1,x2,y2]
+        self.dofs = dofs
+        self.rows = np.repeat(dofs, 6, axis=1).ravel()
+        self.cols = np.tile(dofs, (1, 6)).ravel()
+
+    # ---- element-level energy and gradient ----
+    def _F(self, xl):  # xl (m,6)
+        Ds = np.stack([xl[:, 2:4] - xl[:, 0:2], xl[:, 4:6] - xl[:, 0:2]], axis=2)
+        return Ds @ self.Dm_inv
+
+    def _eg(self, xl, s_m, s_f, alive):
+        F = self._F(xl)
+        pm, pf, dm, df, J, _ = energy_parts(F, self.A, self.p)
+        e = self.area * (s_m * pm + (s_f * pf).sum(1)) * alive
+        Pk = s_m[:, None, None] * dm + (s_f[:, :, None, None] * df).sum(1)
+        H = (self.area * alive)[:, None, None] * (Pk @ self.Dm_inv.transpose(0, 2, 1))
+        g = np.empty_like(xl)
+        g[:, 2:4], g[:, 4:6] = H[:, :, 0], H[:, :, 1]
+        g[:, 0:2] = -g[:, 2:4] - g[:, 4:6]
+        bad = alive & (J <= 0)
+        return e, g, bad
+
+    def energy_grad(self, x, s_m, s_f, alive):
+        xl = x.ravel()[self.dofs]
+        e, g, bad = self._eg(xl, s_m, s_f, alive)
+        G = np.zeros(x.size)
+        np.add.at(G, self.dofs.ravel(), g.ravel())
+        return (np.inf if bad.any() else e.sum()), G
+
+    def hessian(self, x, s_m, s_f, alive, delta=1e-6):
+        xl = x.ravel()[self.dofs]
+        m = len(xl)
+        Ke = np.empty((m, 6, 6))
+        for k in range(6):
+            xp, xm = xl.copy(), xl.copy()
+            xp[:, k] += delta; xm[:, k] -= delta
+            Ke[:, :, k] = (self._eg(xp, s_m, s_f, alive)[1] - self._eg(xm, s_m, s_f, alive)[1]) / (2 * delta)
+        Ke = 0.5 * (Ke + Ke.transpose(0, 2, 1))
+        w, V = np.linalg.eigh(Ke)
+        Ke = (V * np.maximum(w, 0.0)[:, None, :]) @ V.transpose(0, 2, 1)  # PSD projection
+        n = x.size
+        return sp.csr_matrix((Ke.ravel(), (self.rows, self.cols)), shape=(n, n))
+
+    # ---- Newton solve with Dirichlet DOFs ----
+    def solve(self, x, fixed, s_m, s_f, alive, tol=1e-7, maxit=60):
+        """x: (n,2) initial guess with fixed DOFs already at their targets; fixed: (2n,) bool."""
+        x = x.copy()
+        free = ~fixed
+        e, g = self.energy_grad(x, s_m, s_f, alive)
+        scale = max(1.0, np.abs(g[free]).max())
+        for it in range(maxit):
+            if np.abs(g[free]).max() < tol * scale:
+                return x, it, True
+            K = self.hessian(x, s_m, s_f, alive)[free][:, free]
+            K = K + sp.identity(K.shape[0]) * 1e-10 * K.diagonal().max()
+            dx = np.zeros(x.size)
+            dx[free] = -spsolve(K.tocsc(), g[free])
+            t = 1.0
+            while t > 1e-8:
+                xn = (x.ravel() + t * dx).reshape(x.shape)
+                en, gn = self.energy_grad(xn, s_m, s_f, alive)
+                if en <= e + 1e-4 * t * (g @ dx):
+                    break
+                t *= 0.5
+            if t <= 1e-8:
+                return x, it, False
+            x, e, g = xn, en, gn
+        return x, maxit, np.abs(g[free]).max() < tol * scale
+
+    def element_F(self, x):
+        return self._F(x.ravel()[self.dofs])
+
+    def internal_force(self, x, s_m, s_f, alive):
+        return self.energy_grad(x, s_m, s_f, alive)[1].reshape(-1, 2)

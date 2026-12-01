@@ -1,0 +1,75 @@
+"""Graded, jittered Delaunay meshes for strip-like specimens (x = load axis, mm)."""
+import numpy as np
+from scipy.spatial import Delaunay
+
+# Ni Annaidh 2012a Fig. 1b die (mm): 115 long, 6 wide x 33 gauge, 25-wide ends.
+# Taper length/shape digitised from the figure: 18 straight + 23 taper per side (shortcut: cosine taper).
+DOGBONE = dict(L=115.0, grip=18.0, taper=23.0, gauge=33.0, w_gauge=6.0, w_grip=25.0)
+
+
+def dogbone_width(x, g=DOGBONE):
+    x = np.asarray(x, float)
+    a, b = g["grip"], g["grip"] + g["taper"]
+    c, d = b + g["gauge"], b + g["gauge"] + g["taper"]
+    s = np.clip(np.where(x < b, (x - a) / g["taper"], (d - x) / g["taper"]), 0.0, 1.0)
+    w_t = g["w_gauge"] + (g["w_grip"] - g["w_gauge"]) * 0.5 * (1 + np.cos(np.pi * s))
+    return np.where((x >= b) & (x <= c), g["w_gauge"], w_t)
+
+
+def strip(L, width_fn, h_fn, seed=0, jitter=0.15):
+    """Columns of points across the local width, alternate columns offset, light jitter."""
+    rng = np.random.default_rng(seed)
+    xs = [0.0]
+    while xs[-1] < L:
+        xs.append(min(L, xs[-1] + h_fn(xs[-1])))
+    if L - xs[-2] < 0.5 * h_fn(L):
+        xs.pop(-2)
+    pts = []
+    for j, x in enumerate(xs):
+        h, w = h_fn(x), float(width_fn(x))
+        n = max(1, int(round(w / h)))
+        ys = np.linspace(-w / 2, w / 2, n + 1)
+        if j % 2 and n > 1:
+            ys = np.concatenate([[ys[0]], 0.5 * (ys[1:] + ys[:-1]), [ys[-1]]])
+        col = np.column_stack([np.full_like(ys, x), ys])
+        if 0 < j < len(xs) - 1:  # jitter interior points only; keep boundary on the outline
+            inner = np.abs(ys) < w / 2 - 1e-9
+            col[inner] += rng.uniform(-jitter, jitter, (inner.sum(), 2)) * h
+        pts.append(col)
+    X = np.vstack(pts)
+    tri = Delaunay(X).simplices
+    c = X[tri].mean(1)
+    keep = np.abs(c[:, 1]) < 0.5 * width_fn(c[:, 0]) - 1e-9
+    tri = tri[keep]
+    return _clean(X, tri)
+
+
+def _clean(X, T, min_rel_area=1e-3):
+    a = _signed_area(X, T)
+    T = np.where((a < 0)[:, None], T[:, [0, 2, 1]], T)
+    a = np.abs(a)
+    T = T[a > min_rel_area * np.median(a)]
+    used = np.unique(T)
+    remap = -np.ones(len(X), int)
+    remap[used] = np.arange(len(used))
+    return X[used], remap[T]
+
+
+def _signed_area(X, T):
+    p0, p1, p2 = X[T[:, 0]], X[T[:, 1]], X[T[:, 2]]
+    return 0.5 * ((p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1]))
+
+
+def dogbone(h_gauge=0.5, h_grip=2.0, seed=0):
+    g = DOGBONE
+    a, d = g["grip"], g["L"] - g["grip"]
+
+    def h_fn(x):  # fine over taper+gauge, blended to coarse in the grips
+        dist = max(a - x, x - d, 0.0)
+        return min(h_grip, h_gauge + dist * (h_grip - h_gauge) / 6.0)
+
+    return strip(g["L"], dogbone_width, h_fn, seed)
+
+
+def rectangle(L, W, h, seed=0):
+    return strip(L, lambda x: np.full_like(np.asarray(x, float), W), lambda x: h, seed)

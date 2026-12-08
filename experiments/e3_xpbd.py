@@ -6,7 +6,8 @@ XPBD in verification mode: physical GOH_SKIN, rho = 1.1e-9 t/mm^3 (no mass scali
 one damage update per substep (sim/damage_nb.step_coupled), cosine-eased pull to LAM_END over T_LOAD.
 Variants: cb, local (band width frozen at h_ref = 0.4), naive (erode at onset), levine (erode when
 psi_f reaches G/(2h), h = sqrt(2 area)).
-Usage: python experiments/e3_xpbd.py run [h ...] | diag | fix c_damp | report | plot
+Usage: python experiments/e3_xpbd.py run [h ...] | seeds variant[,v] seed[,s] [h ...] | diag | fix c_damp | report
+       | plot
 """
 import os
 import sys
@@ -67,6 +68,7 @@ def run(job, T_load=T_LOAD, tag="", c_damp=0.0, dt_h=DT_H, lam_end=LAM_END):
     """c_damp (1/s): mass-proportional viscous damping, v *= exp(-c_damp * dt) applied every DAMP_EVERY
     substeps (0 = none, the verified scheme). dt_h overrides DT_H (dt_sub = dt_h * h)."""
     variant, h, seed, G = job
+    t0 = time.time()
     st, dmg, top, bot, c = setup(variant, h, seed, G)
     dt = dt_h * h
     n_tot = int(round(T_load / dt))
@@ -103,9 +105,10 @@ def run(job, T_load=T_LOAD, tag="", c_damp=0.0, dt_h=DT_H, lam_end=LAM_END):
                oversized=int(dmg.oversized.sum()), dt=dt, T_load=T_load, substeps=st.substeps,
                inverted=st.n_inverted, cpu=time.process_time() - cpu, c_damp=c_damp, dt_h=dt_h,
                dead_xy=c[~dmg.alive].tolist(), d_dead=dmg.d_f[~dmg.alive].tolist(),
-               damaged_alive_xy=c[dmg.alive & (dmg.d_f.max(1) > 0.1)].tolist())
+               damaged_alive_xy=c[dmg.alive & (dmg.d_f.max(1) > 0.1)].tolist(), wall=time.time() - t0)
     json.dump(out, open(RES / f"e3x_{variant}_h{h:g}_s{seed}_G{G:g}{tag}.json", "w"))
     return f"{variant} h={h} s={seed}{tag}: m={out['m']} substeps={st.substeps} cpu={out['cpu']:.0f}s " \
+           f"wall={out['wall']:.0f}s " \
            f"tip={rows[-1]['tip']:.1f} lam={rows[-1]['lam']:.3f}"
 
 
@@ -191,14 +194,14 @@ def report(write=True):
         with open(RES / "e3x_table.csv", "w") as f:
             f.write(",".join(cols) + "\n")
             for q in rows:
-                f.write(",".join(q[0] if isinstance(q, str) else f"{q:.6g}" for q in q) + "\n")
+                f.write(",".join(x if isinstance(x, str) else f"{x:.6g}" for x in q) + "\n")
 
     def by_h(src, v, key="G_dmg"):
         g = {}
         for (vv, h, sd), (r, s) in src.items():
             if vv == v and np.isfinite(s.get(key, np.nan)):
                 g.setdefault(h, []).append(s[key] / r["G"] if key.startswith("G_") else s[key])
-        return {h: (np.mean(a), np.std(a), len(a)) for h, a in sorted(g.items())}
+        return {h: (np.mean(a), np.std(a, ddof=1) if len(a) > 1 else 0.0, len(a)) for h, a in sorted(g.items())}  # sample SD
 
     def spread(g, hmax=np.inf):
         mu = [m for h, (m, _, _) in g.items() if h <= hmax]
@@ -416,6 +419,14 @@ if __name__ == "__main__":
         jobs += [(("cb", h, 0, 5.0), 2 * T_LOAD, "_T2x") for h in (0.6, 0.4) if h in hs]  # rate check
         jobs.sort(key=lambda j: j[0][1])  # finest first: longest runs start early
         with Pool(min(WORKERS, len(jobs))) as p:
+            for msg in p.imap_unordered(_run, jobs):
+                print(msg, flush=True)
+    elif sys.argv[1] == "seeds":  # extra meshes, same settings as run: seeds levine,naive 1,2 [h ...]
+        jobs = [((v, h, s, 5.0),) for v in sys.argv[2].split(",") for s in map(int, sys.argv[3].split(","))
+                for h in ([float(x) for x in sys.argv[4:]] or HS)]
+        jobs = [j for j in jobs if not (RES / "e3x_{}_h{:g}_s{}_G{:g}.json".format(*j[0])).exists()]  # never overwrite
+        jobs.sort(key=lambda j: j[0][1])  # finest first: longest runs start early
+        with Pool(max(1, min(WORKERS, len(jobs)))) as p:
             for msg in p.imap_unordered(_run, jobs):
                 print(msg, flush=True)
     elif sys.argv[1] == "diag":  # E3x objectivity diagnosis (h = 0.28, 0.2; seed 0)

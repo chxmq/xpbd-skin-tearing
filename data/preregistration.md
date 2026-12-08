@@ -55,4 +55,22 @@ Committed before any damage simulation or 45° prediction is run. Changes after 
 If the primary 45° prediction fails, the result is reported as a failure and C3 is narrowed to "calibrated on 0°/90°, with a documented off-axis limitation". Neither the model nor the parameters are changed in order to pass.
 
 ## Changes after commit
-(none)
+- 2026-12-02, before any damage simulation of the 45° specimen and before any full E2 run:
+  1. **Softening law.** The energy-driven exponential softening was replaced by strain-driven exponential softening of the effective fibre stress, with the closed form g = ψ_f(E_on) + s0(E_on)·E_s.
+     - Reason: a uniaxial-bar check showed that the energy-driven law hardens after onset on fine meshes, because the GOH fibre stiffens. Damage then spread instead of localising, and the peak stress depended on mesh size.
+     - Effect: onset criteria and calibration targets are unchanged.
+  2. **Inter-fibre mode.** This mode now starts softening of every taut fibre family from its current strain, instead of applying a separate whole-element damage variable. The matrix term is removed by erosion only.
+     - Reason: this keeps an exact dissipation formula.
+  3. **Extra G sensitivity value.** G = 20 N/mm is added as a sensitivity value, because the literature review finished after this protocol was committed (related_work/gf_values.md: pig-skin tearing energies 17–30 kJ/m²).
+     - The primary E2 value stays at the pre-registered 2 N/mm.
+- 2026-12-02, after the first three full runs (0° only) and before any 45° full run. **Clarified the failure-stretch definition.**
+  - New definition: failure stretch = the maximum gauge stretch reached before the stress first falls below 50% of UTS.
+  - Reason: the gauge markers relax after an abrupt rupture, so the stretch *at* the 50% crossing interpolated back towards 1.0.
+  - This matches the paper's own definition ("the maximum stretch obtained before failure", Fig. 3 of 2012a).
+  - Strain energy is integrated up to the same point.
+- 2026-12-02, **after** the 45° result was known. **Damage-law correction.**
+  - Change: the rupture-route onset is now capped at E0 ("return to the onset surface").
+  - Motivation: unrelated to E2. Crack-tip overshoot made elements oversized in the notched-sheet test (E5).
+  - Rerun: E2 Middle 0/45/90° with the corrected law, for consistency.
+  - The 45° outcome is unchanged and still fails: UTS 11.25 → 10.98 MPa (CI [22.80, 34.90]). 0°: 31.99 → 31.62 MPa; 90°: unchanged at 18.39 MPa.
+  - The calibration (onset parameters) was not refitted.

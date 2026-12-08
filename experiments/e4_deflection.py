@@ -5,9 +5,11 @@ angle phi from the load axis (fibres at phi +/- 41 deg). Damage allowed everywhe
 Deflection = angle between the crack path (line fit through eroded-element centroids, material frame)
 and the straight path (+y), positive toward +x. Controls: isotropic fibre term (kappa = 1/3) and
 three random meshes per angle (paths should not follow mesh lines).
+E4_ONSET=e2: check runs with E0/c0 of the corrected E2 fit (results/e2_calibration.json, goh_Middle, selected
+model) instead of ONSET_E3_E6; reads and writes results/e4_onset_check/.
 Usage: python experiments/e4_deflection.py run | report
 """
-import os, sys, json
+import os, sys, json, time
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ.setdefault(_v, "1")
 from pathlib import Path
@@ -29,10 +31,14 @@ TIP_Y = -W / 2 + A0
 STAG_CAP = 80
 HOLD = os.environ.get("E4_HOLD", "1") != "0"   # hold the clamps while the staggered loop is at its cap
 OUT = RES if HOLD else RES / "no_hold"         # E4_HOLD=0: comparison runs without holding
+if os.environ.get("E4_ONSET") == "e2":
+    _s = json.load(open(RES / "e2_calibration.json"))["goh_Middle"]
+    CAL, OUT = {k: _s["fits"][_s["selected"]][k] for k in ("E0", "c0")}, OUT / "e4_onset_check"
 
 
 def run(job):
     tag, phi_deg, iso, seed, h = job
+    t0, cpu0 = time.time(), time.process_time()
     X, T = sent(L, W, A0, h=h, band=7.0, seed=seed)
     p = dict(GOH_SKIN, kappa=1.0 / 3.0) if iso else GOH_SKIN
     A = fibre_dirs(np.deg2rad(phi_deg), p["gamma"], len(T))
@@ -67,7 +73,11 @@ def run(job):
         if ytip > W / 2 - 1.5 or (len(rows) > 5 and Fx < 0.05 * max(r["F"] for r in rows)):
             break
     out = dict(tag=tag, phi=phi_deg, iso=iso, seed=seed, h=h, rows=rows, dead_xy=c[~dmg.alive].tolist(),
-               modes=np.bincount(dmg.mode.ravel(), minlength=3).tolist())
+               modes=np.bincount(dmg.mode.ravel(), minlength=3).tolist(), E0=CAL["E0"], c0=CAL["c0"],
+               modes_eroded=np.bincount(dmg.mode[~dmg.alive].ravel(), minlength=3).tolist(),
+               oversized=np.bincount(dmg.mode[dmg.oversized], minlength=3).tolist(),   # per route, like modes
+               onset_h=dmg.h[dmg.on_f].tolist(), onset_mode=dmg.mode[dmg.on_f].tolist(),
+               wall=time.time() - t0, cpu=time.process_time() - cpu0)
     OUT.mkdir(exist_ok=True)
     json.dump(out, open(OUT / f"e4_{tag}_s{seed}.json", "w"))
     return f"{tag} s={seed}: dead={int((~dmg.alive).sum())} steps={len(rows)}"
@@ -109,12 +119,12 @@ def local_orientation(dead_xy, radius=1.0):
 def report():
     import glob
     out = {}
-    for p in sorted(q for q in glob.glob(str(RES / "e4_*.json")) if "summary" not in q):
+    for p in sorted(q for q in glob.glob(str(OUT / "e4_*.json")) if "summary" not in q):
         r = json.load(open(p)); ang, length = deflection(r["dead_xy"]); loc = local_orientation(r["dead_xy"])
         out[Path(p).stem] = dict(phi=r["phi"], iso=r["iso"], seed=r["seed"], deflection=ang, local=loc, length=length, modes=r["modes"])
         print(f"{Path(p).stem:22s} phi={r['phi']:5.1f} iso={r['iso']} global={ang:6.1f} deg  local |angle|={loc:5.1f} deg  "
               f"length={length:.1f} mm  modes={r['modes']}")
-    json.dump(out, open(RES / "e4_summary.json", "w"), indent=1)
+    json.dump(out, open(OUT / "e4_summary.json", "w"), indent=1)
 
 
 if __name__ == "__main__":

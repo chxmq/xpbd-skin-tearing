@@ -1,12 +1,18 @@
-"""Two-mode, fibre-resolved damage with crack-band regularisation (numpy reference version).
+"""Fibre-resolved damage with crack-band regularisation (numpy reference version).
 
-Modes per element:
-  fibre rupture, family i: onset E_i >= E0, driving Y_i = psi_f_i (undamaged), degrades family i;
-  matrix / inter-fibre:   onset I1 - 3 >= c0, driving Y_m = psi_m + sum_i (1-d_i) psi_f_i, degrades all.
-Softening per mode: d = 1 - exp(-(kappa - Y0)/Ys), kappa = running max of Y after onset.
-Dissipated energy density under monotone loading is exactly g = Y0 + Ys (integral of kappa d'(kappa)),
-so the crack band rule h * g = G gives Ys = G/h - Y0 in closed form. Snap-back if h > G/Y0 ("oversized").
-Fibre-mode G is split equally between the two families (a crack crossing both dissipates G).
+Each fibre family i of an element softens from its own onset:
+  onset when E_i >= E0 (fibre rupture) or when the element's inter-fibre criterion I1 - 3 >= c0 is met
+  (then every taut family starts softening from its current strain).
+Strain-driven exponential softening of the effective fibre stress s(E) = d psi_f / dE:
+  (1 - d_i) s0(chi) = s0(E_on) exp(-(chi - E_on)/Es),  chi = running max of E_i after onset,
+so the fibre stress drops immediately after onset for any element size (the GOH fibre stiffens, so an
+energy-driven law would harden after onset on fine meshes and spread damage instead of localising).
+Dissipated energy per unit volume under monotone loading is exactly
+  g = psi_f(E_on) + s0(E_on) * Es          (work = int_0^E_on s0 dE + int s0(E_on) e^{-x/Es} dx)
+and the crack-band rule h*g = G_i gives Es = (G_i/h - Y0)/s0(E_on). Snap-back if h > G_i/Y0 ("oversized").
+G is split equally between the two families (a crack crossing both dissipates G). h = projected element
+width along the crack normal, taken as the max principal stretch direction at onset (material frame).
+The matrix term is never damaged; it is removed by erosion (psi < eps_er * psi_0), and booked as eroded.
 """
 from dataclasses import dataclass
 import numpy as np
@@ -15,18 +21,25 @@ from .material import energy_parts
 
 @dataclass
 class DamageParams:
-    E0: float = np.inf      # fibre-rupture onset (GOH fibre strain E_i); inf disables the mode
-    c0: float = np.inf      # matrix-mode onset (I1 - 3); inf disables the mode
-    Gf: float = 2.0         # fibre-mode fracture energy, N/mm (= kJ/m^2)
-    Gm: float = 2.0         # matrix-mode fracture energy, N/mm
-    eps_er: float = 0.05    # erode when psi < eps_er * psi_0 (undamaged)
-    ys_min_frac: float = 1e-3  # floor on Ys/Y0 for oversized elements (they over-dissipate; counted)
-    regularise: bool = True    # False -> Ys fixed (local damage, mesh-dependent baseline)
-    ys_local: float = 0.5      # Ys/Y0 used when regularise is False
+    E0: float = np.inf      # fibre-rupture onset (GOH fibre strain E_i); inf disables
+    c0: float = np.inf      # inter-fibre onset (I1 - 3); inf disables
+    Gf: float = 2.0         # fracture energy, N/mm (= kJ/m^2), split equally over the two families
+    Gm: float = 2.0         # kept for API compatibility (same G is used for both onset routes)
+    eps_er: float = 0.05    # erode when psi < eps_er * psi_0 (undamaged, same deformation)
+    es_min: float = 1e-4    # floor on Es for oversized elements (they over-dissipate; counted)
+    regularise: bool = True # False -> fixed Es (local damage, mesh-dependent baseline)
+    es_local: float = 0.05  # Es used when regularise is False
+    instant: bool = False   # True -> element erodes at onset (naive threshold baseline)
+    dd_max: float = 1.0     # max damage increment per update (1 = off); <1 lets the strain field re-equilibrate
+    band: float = 1.0       # crack-band thickness factor beta: eroded bands on P1 triangles are ~beta projected widths thick
 
 
 def psi_f_of_E(E, p):
     return p["mu"] * p["k1"] / (2 * p["k2"]) * (np.exp(p["k2"] * E**2) - 1.0)
+
+
+def s_of_E(E, p):
+    return p["mu"] * p["k1"] * E * np.exp(np.minimum(p["k2"] * E**2, 60.0))
 
 
 def projected_width(X, T, n):
@@ -36,33 +49,39 @@ def projected_width(X, T, n):
 
 
 class Damage:
-    def __init__(self, X, T, A, pmat, pd: DamageParams, zone=None):
+    def __init__(self, X, T, A, pmat, pd: DamageParams, zone=None, e0_scale=None):
         m = len(T)
-        self.zone = np.ones(m, bool) if zone is None else zone  # elements allowed to damage
+        self.e0_scale = np.ones(m) if e0_scale is None else e0_scale  # imperfection hook (localisation studies)
         self.X, self.T, self.A, self.pmat, self.pd = X, T, A, pmat, pd
-        self.d_f = np.zeros((m, 2)); self.d_m = np.zeros(m)
-        self.kap_f = np.zeros((m, 2)); self.kap_m = np.zeros(m)
-        self.on_f = np.zeros((m, 2), bool); self.on_m = np.zeros(m, bool)
-        self.Y0_f = np.full((m, 2), np.nan); self.Ys_f = np.full((m, 2), np.nan)
-        self.Y0_m = np.full(m, np.nan); self.Ys_m = np.full(m, np.nan)
-        self.h_f = np.full((m, 2), np.nan); self.h_m = np.full(m, np.nan)
-        self.oversized_f = np.zeros((m, 2), bool); self.oversized_m = np.zeros(m, bool)
+        self.zone = np.ones(m, bool) if zone is None else zone  # elements allowed to damage
+        self.d_f = np.zeros((m, 2))
+        self.on_f = np.zeros((m, 2), bool)
+        self.mode = np.zeros((m, 2), np.int8)  # 1 fibre rupture, 2 inter-fibre
+        self.E_on = np.full((m, 2), np.nan); self.s_on = np.full((m, 2), np.nan)
+        self.Y0 = np.full((m, 2), np.nan); self.Es = np.full((m, 2), np.nan)
+        self.chi = np.zeros((m, 2)); self.h = np.full((m, 2), np.nan)
+        self.oversized = np.zeros((m, 2), bool)
         self.alive = np.ones(m, bool)
         self.dissipated = 0.0   # N*mm per unit thickness
         self.eroded = 0.0       # stored energy deleted with eroded elements
 
-    def factors(self):
-        s_m = (1.0 - self.d_m) * self.alive
-        s_f = (1.0 - self.d_m)[:, None] * (1.0 - self.d_f) * self.alive[:, None]
-        return s_m, s_f, self.alive
+    # kept for callers that report these
+    @property
+    def oversized_f(self):
+        return self.oversized
 
-    def _ys(self, G, h, Y0):
-        pd = self.pd
-        if not pd.regularise:
-            return np.full_like(h, pd.ys_local) * Y0, np.zeros(h.shape, bool)
-        ys = G / h - Y0
-        over = ys < pd.ys_min_frac * Y0
-        return np.where(over, pd.ys_min_frac * Y0, ys), over
+    @property
+    def oversized_m(self):
+        return np.zeros(len(self.T), bool)
+
+    @property
+    def on_m(self):
+        return (self.mode == 2).any(1)
+
+    def factors(self):
+        s_m = self.alive.astype(float)
+        s_f = (1.0 - self.d_f) * self.alive[:, None]
+        return s_m, s_f, self.alive
 
     def update(self, F, area):
         """Advance damage from end-of-substep deformation gradients F (m,2,2). Returns #newly eroded."""
@@ -73,49 +92,49 @@ class Damage:
         live = self.alive & (J > 0)
         can = live & self.zone
 
-        # fibre rupture onset
-        new_f = can[:, None] & ~self.on_f & (E >= pd.E0)
-        if new_f.any():
-            Y0 = psi_f_of_E(pd.E0, pm)
+        rupt = can[:, None] & (E >= pd.E0 * self.e0_scale[:, None])
+        inter = (can & (I1 - 3.0 >= pd.c0 * self.e0_scale))[:, None] & (E > 0)
+        new = ~self.on_f & (rupt | inter)
+        if new.any():
+            el = np.nonzero(new.any(1))[0]
+            n = np.linalg.eigh(C[el])[1][:, :, 1]          # max principal stretch direction
+            h_el = projected_width(self.X, self.T[el], n)
+            hm = np.full(len(self.T), np.nan); hm[el] = h_el
             for i in range(2):
-                idx = np.nonzero(new_f[:, i])[0]
-                h = projected_width(self.X, self.T[idx], self.A[idx, i])
-                ys, over = self._ys(0.5 * pd.Gf, h, Y0)
-                self.Y0_f[idx, i], self.Ys_f[idx, i], self.h_f[idx, i] = Y0, ys, h
-                self.oversized_f[idx, i] = over
-            self.on_f |= new_f
-        # matrix-mode onset (crack normal = max principal stretch direction, material frame)
-        Ym = psi_m + ((1.0 - self.d_f) * psi_f).sum(1)
-        new_m = can & ~self.on_m & (I1 - 3.0 >= pd.c0)
-        if new_m.any():
-            idx = np.nonzero(new_m)[0]
-            w, V = np.linalg.eigh(C[idx])
-            n = V[:, :, 1]
-            h = projected_width(self.X, self.T[idx], n)
-            ys, over = self._ys(pd.Gm, h, Ym[idx])
-            self.Y0_m[idx], self.Ys_m[idx], self.h_m[idx] = Ym[idx], ys, h
-            self.oversized_m[idx] = over
-            self.on_m |= new_m
+                idx = np.nonzero(new[:, i])[0]
+                # return to the onset surface: a strain that jumped past E0 within one update started
+                # softening at E0 (rupture route); inter-fibre onsets start from the current strain (< E0)
+                Eon = np.where(rupt[idx, i], np.minimum(E[idx, i], pd.E0 * self.e0_scale[idx]), E[idx, i])
+                Y0, s0, h = psi_f_of_E(Eon, pm), s_of_E(Eon, pm), hm[idx]
+                if pd.instant:
+                    Es, over = np.full_like(Eon, pd.es_min), np.zeros(len(idx), bool)
+                elif pd.regularise:
+                    Es = (0.5 * pd.Gf / (pd.band * h) - Y0) / s0
+                    over = Es < pd.es_min
+                    Es = np.where(over, pd.es_min, Es)
+                else:
+                    Es, over = np.full_like(Eon, pd.es_local), np.zeros(len(idx), bool)
+                self.E_on[idx, i], self.s_on[idx, i], self.Y0[idx, i] = Eon, s0, Y0
+                self.Es[idx, i], self.h[idx, i], self.oversized[idx, i] = Es, h, over
+                self.chi[idx, i] = Eon
+                self.mode[idx, i] = np.where(rupt[idx, i], 1, 2)
+            self.on_f |= new
 
-        # softening (history variables only grow)
-        d_f_old, d_m_old = self.d_f.copy(), self.d_m.copy()
-        self.kap_f = np.where(self.on_f & live[:, None], np.maximum(self.kap_f, psi_f), self.kap_f)
-        self.d_f = np.where(self.on_f, 1.0 - np.exp(-np.maximum(self.kap_f - self.Y0_f, 0.0) / self.Ys_f), 0.0)
-        self.d_f = np.maximum(self.d_f, d_f_old)
-        self.kap_m = np.where(self.on_m & live, np.maximum(self.kap_m, Ym), self.kap_m)
-        self.d_m = np.where(self.on_m, 1.0 - np.exp(-np.maximum(self.kap_m - self.Y0_m, 0.0) / self.Ys_m), 0.0)
-        self.d_m = np.maximum(self.d_m, d_m_old)
+        d_old = self.d_f.copy()
+        self.chi = np.where(self.on_f & live[:, None], np.maximum(self.chi, E), self.chi)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            keep = self.s_on / s_of_E(self.chi, pm) * np.exp(-(self.chi - self.E_on) / self.Es)
+        d = np.where(self.on_f, 1.0 - np.clip(keep, 0.0, 1.0), 0.0)
+        if pd.instant:
+            d = np.where(self.on_f, 1.0, 0.0)
+        self.d_f = np.maximum(np.minimum(d, d_old + pd.dd_max), d_old)
+        dd = self.d_f - d_old
+        self.dissipated += float((area[:, None] * live[:, None] * psi_f * dd).sum())
 
-        # dissipation bookkeeping: driving force x damage increment (midpoint in d)
-        dd_f, dd_m = self.d_f - d_f_old, self.d_m - d_m_old
-        self.dissipated += float((area[:, None] * (1 - 0.5 * (self.d_m + d_m_old))[:, None] * psi_f * dd_f).sum()
-                                 + (area * Ym * dd_m).sum())
-
-        # erosion
         psi0 = psi_m + psi_f.sum(1)
-        psi = (1 - self.d_m) * (psi_m + ((1 - self.d_f) * psi_f).sum(1))
-        damaged = self.on_m | self.on_f.any(1)
-        er = live & damaged & (psi0 > 1e-12) & (psi < pd.eps_er * psi0)
+        psi = psi_m + ((1 - self.d_f) * psi_f).sum(1)
+        damaged = self.on_f.any(1)
+        er = live & damaged & (psi0 > 1e-12) & ((psi < pd.eps_er * psi0) | (pd.instant & damaged))
         self.eroded += float((area[er] * psi[er]).sum())
         self.alive &= ~er
         return int(er.sum())

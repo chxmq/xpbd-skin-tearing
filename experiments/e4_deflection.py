@@ -19,12 +19,11 @@ sys.path.insert(0, str(ROOT))
 from sim.material import GOH_SKIN, fibre_dirs
 from sim.mesh import sent
 from sim.qs import QS
-from sim.damage import Damage, DamageParams
+from sim.damage import Damage, DamageParams, ONSET_E3_E6 as CAL
 
 RES = ROOT / "results"
-CAL = json.load(open(RES / "e2_calibration.json"))["goh_Middle"]["fits"]["FM"]
 G = 5.0
-BETA = 1.0   # model as derived (beta = 1.51 is reported as an E3 ablation only)
+BETA = 1.0   # crack-band thickness factor; 1 = the model as derived
 L, W, A0, XC = 30.0, 15.0, 4.5, 15.0
 TIP_Y = -W / 2 + A0
 STAG_CAP = 80

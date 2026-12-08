@@ -27,12 +27,11 @@ sys.path.insert(0, str(ROOT))
 from sim.material import GOH_SKIN, fibre_dirs, energy_parts
 from sim.mesh import sent
 from sim.qs import QS
-from sim.damage import Damage, DamageParams, psi_f_of_E
+from sim.damage import Damage, DamageParams, psi_f_of_E, ONSET_E3_E6
 from sim.rivara import refine, edge_lengths_material
 
 RES = ROOT / "results"
-CAL = json.load(open(RES / "e2_calibration.json"))["goh_Middle"]["fits"]["FM"]
-E0, C0 = CAL["E0"], CAL["c0"]
+E0, C0 = ONSET_E3_E6["E0"], ONSET_E3_E6["c0"]
 G, BETA, PHI = 5.0, 1.0, 90.0
 L, W, A0, XC = 30.0, 15.0, 4.5, 15.0
 TIP_Y = -W / 2 + A0

@@ -209,7 +209,7 @@ def report(write=True):
          f"Same geometry, BCs, damage model and metrics as experiments/e3_pureshear.py (Newton reference). "
          f"XPBD verification mode: rho = {RHO:g} t/mm^3 (no mass scaling), dt_sub = {DT_H:g} s/mm x h, "
          f"one damage update per substep, cosine-eased pull to stretch {LAM_END} over {T_LOAD:g} s, stop when "
-         "the tip passes x = 34. G = 5 N/mm, E0/c0 from results/e2_calibration.json (goh_Middle FM).", "",
+         "the tip passes x = 34. G = 5 N/mm, E0/c0 = sim.damage.ONSET_E3_E6.", "",
          "## G_dmg / G (damage dissipation per unit crack growth, tip in 11-32 mm), mean +- sd (n)", "",
          "| variant | " + " | ".join(f"h = {h:g}" for h in sorted({k[1] for k in X})) + " | spread (h <= 0.81) |",
          "|---|" + "---|" * (len({k[1] for k in X}) + 1)]

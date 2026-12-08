@@ -19,6 +19,10 @@ import numpy as np
 from .material import energy_parts
 
 
+# onset parameters of every E3-E6 run: E2 fit (goh_Middle, FM) with 85 mm free length, results/e2_calibration.json as first committed
+ONSET_E3_E6 = dict(E0=0.35376711964787894, c0=0.8042332548913427)
+
+
 @dataclass
 class DamageParams:
     E0: float = np.inf      # fibre-rupture onset (GOH fibre strain E_i); inf disables

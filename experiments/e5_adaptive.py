@@ -7,7 +7,7 @@ Single-edge-notch tension as in E4 (30 x 15 mm, slit to y = -3 at x = 15, load a
 PHI from the load axis. The crack path is not known in advance, so a uniform mesh must be fine everywhere.
 Snap-back bound h_crit = G/(2 Y0^f) = 0.81 mm (beta = 1); target h_target = 0.4 mm.
 Runs: uniform 1.2/0.8/0.55/0.4/0.3 mm, and coarse
-1.2 mm + refinement to 0.4 mm with r_ref in {0.6, 0.7, 0.8, 0.9}; seeds 1-2 for uniform 0.4 and r_ref 0.8/0.9.
+1.2 mm + refinement to 0.4 mm with r_ref in {0.6, 0.7, 0.8, 0.9}; more seeds: see E5_SEEDS below.
 Indicator per live element: r = max(max_i E_i / E0, (I1 - 3) / c0); mark when r >= r_ref and the longest
 material edge exceeds h_target; refine after each converged solve and re-solve until nothing is marked;
 only then update damage. Children inherit all per-element arrays (P1 field reproduced exactly).
@@ -168,8 +168,8 @@ if __name__ == "__main__":
             jobs = [("uniform0.3", 0.3, None, None, sd) for sd in (1, 2)] + \
                    [(t, hb, ht, rr, sd) for sd in (3, 4) for (t, hb, ht, rr) in
                     [("uniform0.4", 0.4, None, None), ("adapt_r0.9", 1.2, H_TARGET, 0.9)]]
-        if os.environ.get("E5_SEEDS") == "all":   # the full set: n = 5 for the headline pair, n = 3 for uniform 0.3 and r_ref 0.8
-            jobs = [(f"uniform{h:g}", h, None, None, 0) for h in (1.2, 0.8, 0.55)] + \
+        if os.environ.get("E5_SEEDS") == "all":   # the full set: n = 5 for the headline pair, n = 3 for the other uniform sizes and r_ref 0.8
+            jobs = [(f"uniform{h:g}", h, None, None, sd) for h in (1.2, 0.8, 0.55) for sd in range(3)] + \
                    [("uniform0.4", 0.4, None, None, sd) for sd in range(5)] + [("uniform0.3", 0.3, None, None, sd) for sd in range(3)] + \
                    [(f"adapt_r{r:g}", 1.2, H_TARGET, r, 0) for r in (0.6, 0.7)] + \
                    [("adapt_r0.8", 1.2, H_TARGET, 0.8, sd) for sd in range(3)] + [("adapt_r0.9", 1.2, H_TARGET, 0.9, sd) for sd in range(5)]

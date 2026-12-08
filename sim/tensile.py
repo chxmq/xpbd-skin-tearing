@@ -37,6 +37,7 @@ def run_tensile(X, T, langer_angle, pmat, pdmg=None, grips="clamped", clamp_len=
     ones_f = np.ones((m, 2)); ones_m = np.ones(m); alive = np.ones(m, bool)
     rows, peak, u = [], 0.0, 0.0
     lam_g = 1.0
+    first_on = None  # elements of the first damage update with an onset: row index, centroids, route per family
     while lam_g < lam_max:
         du = d_lam * L_gauge  # gauge strains faster than the clamp-to-clamp average; fine steps
         u += du
@@ -51,6 +52,9 @@ def run_tensile(X, T, langer_angle, pmat, pdmg=None, grips="clamped", clamp_len=
                 break
             d_old = dmg.d_f.copy()
             n_er = dmg.update(qs.element_F(x), qs.area)
+            if first_on is None and dmg.on_f.any():
+                k = np.nonzero(dmg.on_f.any(1))[0]
+                first_on = dict(row=len(rows), xy=X[T[k]].mean(1).tolist(), mode=dmg.mode[k].tolist())
             if n_er == 0 and np.abs(dmg.d_f - d_old).max() < 1e-3:
                 break
         s_m, s_f, alive = dmg.factors() if dmg else (ones_m, ones_f, alive)
@@ -73,4 +77,4 @@ def run_tensile(X, T, langer_angle, pmat, pdmg=None, grips="clamped", clamp_len=
         peak = max(peak, P)
         if (dmg is not None and P < stop_drop * peak) or P > p_stop:
             break
-    return rows, dict(x=x, dmg=dmg, A=A, qs=qs)
+    return rows, dict(x=x, dmg=dmg, A=A, qs=qs, first_onset=first_on)

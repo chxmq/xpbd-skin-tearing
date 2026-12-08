@@ -5,9 +5,11 @@ Stages (each caches to results/):
   calibrate - fit candidate failure models F, M, FM on the surrogate; apply the selection rule
   full      - full damage simulations at the calibrated parameters (official numbers)
   report    - metrics vs data with 95% CIs, standardised errors, pass/fail
+  full_bc   - check, not part of the protocol: goh Middle full runs with damage also disabled within
+              BC_MARGIN mm beyond each clamp edge; writes results/e2_bc_check/
 Usage: python experiments/e2_calibration.py elastic calibrate full report
 """
-import os, sys, json, csv
+import os, sys, json, csv, time, inspect
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_v, "1")  # one BLAS thread per worker process (avoids oversubscription)
 from pathlib import Path
@@ -19,7 +21,7 @@ from scipy.stats import t as tdist
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from sim.material import GOH_SKIN
-from sim.mesh import dogbone
+from sim.mesh import dogbone, DOGBONE
 from sim.damage import DamageParams
 from sim.tensile import run_tensile
 
@@ -29,6 +31,7 @@ VARIANTS = {"goh": dict(GOH_SKIN), "gamma0": dict(GOH_SKIN, gamma=0.0), "iso": d
 ANGLES = [0, 45, 90]
 G_REF = 2.0  # N/mm, pre-registered; sensitivity 1 and 4
 H_EL, H_FULL = 0.5, 0.4
+BC_MARGIN = 2.0  # mm, full_bc only
 
 
 def table3():
@@ -154,16 +157,22 @@ def stage_calibrate():
 
 # ---------------- full damage simulations ----------------
 def _full(job):
-    tag, var, ang, E0, c0, G, grips = job
+    tag, var, ang, E0, c0, G, grips = job[:7]
+    zone = job[7] if len(job) > 7 else None  # damage zone (x from, x to) in mm; None: run_tensile's default, the grip ends
+    t0, cpu0 = time.time(), time.process_time()
     X, T = dogbone(H_FULL, 2.0, 0)
     pd = DamageParams(E0=E0, c0=c0, Gf=G, Gm=G)
-    rows, st = run_tensile(X, T, np.deg2rad(ang), VARIANTS[var], pd, grips=grips, d_lam=0.0025, lam_max=1.9, p_stop=200.0)
+    rows, st = run_tensile(X, T, np.deg2rad(ang), VARIANTS[var], pd, grips=grips, d_lam=0.0025, lam_max=1.9, p_stop=200.0,
+                           **({} if zone is None else dict(damage_zone=zone)))
     d = st["dmg"]
-    res = dict(tag=tag, var=var, ang=ang, E0=E0, c0=c0, G=G, grips=grips,
+    res = dict(tag=tag, var=var, ang=ang, E0=E0, c0=c0, G=G, grips=grips, damage_zone=zone,
                curve=[(r["lam_gauge"], r["P"], r["lam_clamp"], r["dissipated"], r["eroded"], r["n_dead"]) for r in rows],
                oversized_f=int(d.oversized_f.sum()), oversized_m=int(d.oversized_m.sum()),
-               onset_f=int((d.mode == 1).sum()), onset_m=int((d.mode == 2).sum()))
-    json.dump(res, open(RES / f"e2_full_{tag}.json", "w"), default=float)
+               onset_f=int((d.mode == 1).sum()), onset_m=int((d.mode == 2).sum()), first_onset=st["first_onset"],
+               wall=time.time() - t0, cpu=time.process_time() - cpu0)
+    out = RES if zone is None else RES / "e2_bc_check"
+    out.mkdir(exist_ok=True)
+    json.dump(res, open(out / f"e2_full_{tag}.json", "w"), default=float)
     return tag
 
 
@@ -187,6 +196,18 @@ def stage_full(extra=False):
     cal = json.load(open(RES / "e2_calibration.json"))
     jobs = [j for j in full_jobs(cal, extra) if not (RES / f"e2_full_{j[0]}.json").exists()]
     with Pool(min(8, len(jobs) or 1)) as p:
+        for tag in p.imap_unordered(_full, jobs):
+            print("done", tag, flush=True)
+
+
+def stage_full_bc():
+    """goh Middle at the calibrated E0/c0 and G_REF, damage zone shrunk to BC_MARGIN mm beyond each clamp edge."""
+    s = json.load(open(RES / "e2_calibration.json"))["goh_Middle"]
+    f, cl = s["fits"][s["selected"]], inspect.signature(run_tensile).parameters["clamp_len"].default
+    zone = (cl + BC_MARGIN, DOGBONE["L"] - cl - BC_MARGIN)
+    jobs = [(f"goh_Middle_{a}", "goh", a, f["E0"], f["c0"], G_REF, "clamped", zone) for a in ANGLES]
+    jobs = [j for j in jobs if not (RES / "e2_bc_check" / f"e2_full_{j[0]}.json").exists()]
+    with Pool(len(jobs) or 1) as p:
         for tag in p.imap_unordered(_full, jobs):
             print("done", tag, flush=True)
 
@@ -242,4 +263,4 @@ def stage_report():
 if __name__ == "__main__":
     for st in sys.argv[1:]:
         {"elastic": stage_elastic, "calibrate": stage_calibrate, "full": stage_full,
-         "full_extra": lambda: stage_full(True), "report": stage_report}[st]()
+         "full_extra": lambda: stage_full(True), "full_bc": stage_full_bc, "report": stage_report}[st]()

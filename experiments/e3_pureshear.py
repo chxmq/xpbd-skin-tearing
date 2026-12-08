@@ -8,9 +8,11 @@ G_meas = W0(lambda_run) * h0, read from the stretch at which the crack runs: no 
 damage-energy bookkeeping. Mesh objectivity = lambda_run independent of h.
 Variants: cb (ours), local (Es frozen at h_ref), naive (erode at onset), levine (erode when fibre
 energy reaches G/(2h): energy-scaled brittle threshold, spring-mass-fracture style).
-Usage: python experiments/e3_pureshear.py run [h ...] | report
+Usage: python experiments/e3_pureshear.py run [variant ...] [h ...] | report
+Env: E3_STAG_CAP (staggered-loop cap, default 80; other values write results/cap_study/*_cap<N>.json),
+E3_SEED0=1 (seed 0 only), E3_G, E3_PROCS, E3_HOLD, E3_BETA. Each run JSON stores its wall and CPU time (s).
 """
-import os, sys, json
+import os, sys, json, time
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ.setdefault(_v, "1")
 from pathlib import Path
@@ -40,9 +42,12 @@ def W0(lam, langer=LANGER):
     return float(pm[0] + pf[0].sum())
 
 
-STAG_CAP = 80
+STAG_CAP = int(os.environ.get("E3_STAG_CAP", "80"))
 HOLD = os.environ.get("E3_HOLD", "1") != "0"   # hold the clamps while the staggered loop is at its cap
 OUT = RES if HOLD else RES / "no_hold"         # E3_HOLD=0: comparison runs without holding
+TAG = ""
+if STAG_CAP != 80:   # iteration-cap convergence study
+    OUT, TAG = OUT / "cap_study", f"_cap{STAG_CAP}"
 
 
 def lam_c(G, h0=H0):
@@ -51,6 +56,7 @@ def lam_c(G, h0=H0):
 
 def run(job):
     variant, h, seed, G = job
+    t_wall, t_cpu = time.perf_counter(), time.process_time()
     X, T = trouser(L, H0, A0, h=h, band=1.5, seed=seed)
     m = len(T)
     A = fibre_dirs(LANGER, GOH_SKIN["gamma"], m)
@@ -107,9 +113,10 @@ def run(job):
         if tip > L - 6.0:
             break
     out = dict(variant=variant, h=h, seed=seed, G=G, m=m, lam_c=lc, rows=rows, band=pd.band,
-               oversized=int(dmg.oversized.sum()), dead_xy=c[~dmg.alive].tolist())
-    OUT.mkdir(exist_ok=True)
-    json.dump(out, open(OUT / f"e3_ps_{variant}_h{h:g}_s{seed}_G{G:g}.json", "w"))
+               oversized=int(dmg.oversized.sum()), dead_xy=c[~dmg.alive].tolist(), stag_cap=STAG_CAP,
+               wall=time.perf_counter() - t_wall, cpu=time.process_time() - t_cpu)
+    OUT.mkdir(parents=True, exist_ok=True)
+    json.dump(out, open(OUT / f"e3_ps_{variant}_h{h:g}_s{seed}_G{G:g}{TAG}.json", "w"))
     return f"{variant} h={h} s={seed} G={G}: m={m} steps={len(rows)}"
 
 
@@ -151,10 +158,10 @@ if __name__ == "__main__":
         args = sys.argv[2:]
         variants = [a for a in args if not a[0].isdigit()] or ["cb", "local", "naive", "levine"]
         hs = [float(a) for a in args if a[0].isdigit()] or [0.6, 0.4, 0.2]
-        seeds = {"cb": (0, 1, 2), "cbdd": (0, 1, 2), "cbb": (0, 1, 2)} if not os.environ.get("E3_SEED0") else {}
+        seeds = (0,) if os.environ.get("E3_SEED0") else (0, 1, 2)
         Gj = float(os.environ.get("E3_G", "5"))
-        jobs = [(v, h, s, Gj) for h in hs for v in variants for s in seeds.get(v, (0,))
-                if not (OUT / f"e3_ps_{v}_h{h:g}_s{s}_G{Gj:g}.json").exists()]
+        jobs = [(v, h, s, Gj) for h in hs for v in variants for s in seeds
+                if not (OUT / f"e3_ps_{v}_h{h:g}_s{s}_G{Gj:g}{TAG}.json").exists()]
         with Pool(min(int(os.environ.get("E3_PROCS", "6")), max(len(jobs), 1))) as p:
             for msg in p.imap_unordered(run, jobs):
                 print(msg, flush=True)

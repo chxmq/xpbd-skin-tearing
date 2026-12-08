@@ -8,12 +8,12 @@ so 0.5 C_k^2 / alpha_k = area * s_k * psi_k reproduces sim/material.energy_parts
 Everything is per unit thickness: masses rho*area/3 per node (t/mm), forces N/mm.
 
 Two modes (same code, different parameters):
-- verification: physical sim/material.GOH_SKIN, rho = 1.1e-9 t/mm^3, boundary loading slow enough
-  that kinetic energy < 1% of internal energy (check with `energies`), substep dt small enough
-  that the solver has converged (see experiments/e1_verification.py for the numbers).
-- interactive: fixed frame dt (e.g. 1/60 s) and an n_sub that fits the time budget. The single
-  sweep per substep then under-resolves the stiff fibres; e1_verification.py reports the
-  deviation from verification mode.
+- verification: physical sim/material.GOH_SKIN, rho = 1.1e-9 t/mm^3, smooth boundary loading slow
+  enough that kinetic energy < 1% of internal energy (check with `energies`). The error of the
+  one-sweep fixed point scales with dt_sub / h: E1 measured ~1.5% at dt_sub = 8e-7 s * h[mm] and
+  < 0.3% at 4e-7 s * h[mm] (uniaxial, stretch <= 1.5); see results/e1_summary.md.
+- interactive: fixed frame dt (e.g. 1/60 s) and an n_sub that fits the time budget. With physical
+  skin stiffness this is NOT usable: dt_sub is 100x too large and the solve diverges (E1).
 
 Damage coupling: s_m (m,), s_f (m,2), alive (m,) are frozen during a call to
 `step`. To update damage between substeps call `step(..., dt=dt_sub, n_sub=1)` in a loop and
@@ -30,7 +30,7 @@ PSI_EPS = 1e-14  # MPa; below this the gradient of sqrt(2 psi) is 0/0 (rest stat
 S_MIN = 1e-6     # stiffness factors below this are treated as fully damaged
 
 
-@njit(cache=True)
+@njit(cache=True, inline="always")
 def _term(F, a, k, mu, k1, k2, kap, P):
     """psi_k(F) and P = d psi_k / dF (written into P) for term k (0 matrix, 1/2 fibre family).
     Scalar port of material.energy_parts. Returns (psi, J); psi = 0 when J <= 0."""
@@ -55,7 +55,7 @@ def _term(F, a, k, mu, k1, k2, kap, P):
     E = kap * I1 + (1.0 - 3.0 * kap) * (fa0 * fa0 + fa1 * fa1) - 1.0
     if E <= 0.0:  # tension-only fibres
         return 0.0, J
-    ex = np.exp(k2 * E * E)
+    ex = np.exp(min(k2 * E * E, 60.0))  # same cap as material.energy_parts (E > 21 only)
     c = mu * k1 * E * ex
     b = 2.0 * (1.0 - 3.0 * kap)
     P[0, 0] = c * (kap * d00 + b * fa0 * a0)
@@ -65,17 +65,19 @@ def _term(F, a, k, mu, k1, k2, kap, P):
     return mu * k1 / (2.0 * k2) * (ex - 1.0), J
 
 
-@njit(cache=True)
-def _constraint(x, i0, i1, i2, D, a, k, mu, k1, k2, kap, F, P, g):
-    """C_k = sqrt(2 psi_k) of one element and its node gradients g (3,2). Returns (C, J);
+@njit(cache=True, inline="always")  # inlined + whole arrays: avoids per-call array views
+def _constraint(x, T, Dm_inv, A, e, k, mu, k1, k2, kap, F, P, g):
+    """C_k = sqrt(2 psi_k) of element e and its node gradients g (3,2). Returns (C, J);
     C = 0 (g not set) when J <= 0 or psi_k < PSI_EPS."""
+    i0, i1, i2 = T[e, 0], T[e, 1], T[e, 2]
+    D = Dm_inv[e]
     d1x, d1y = x[i1, 0] - x[i0, 0], x[i1, 1] - x[i0, 1]
     d2x, d2y = x[i2, 0] - x[i0, 0], x[i2, 1] - x[i0, 1]
     F[0, 0] = d1x * D[0, 0] + d2x * D[1, 0]
     F[0, 1] = d1x * D[0, 1] + d2x * D[1, 1]
     F[1, 0] = d1y * D[0, 0] + d2y * D[1, 0]
     F[1, 1] = d1y * D[0, 1] + d2y * D[1, 1]
-    psi, J = _term(F, a, k, mu, k1, k2, kap, P)
+    psi, J = _term(F, A[e], k, mu, k1, k2, kap, P)
     if J <= 0.0 or psi < PSI_EPS:
         return 0.0, J
     C = np.sqrt(2.0 * psi)
@@ -88,7 +90,7 @@ def _constraint(x, i0, i1, i2, D, a, k, mu, k1, k2, kap, F, P, g):
 
 @njit(cache=True)
 def _substeps(x, v, w, T, Dm_inv, area, A, s_m, s_f, alive, mu, k1, k2, kap,
-              dt, n, x_end, fixed, order, first, beta):
+              dt, n, x_end, fixed, order, first, beta, omega, n_iter, lam):
     nn, m = x.shape[0], T.shape[0]
     x0 = x.copy()
     xp = np.empty_like(x)
@@ -103,36 +105,41 @@ def _substeps(x, v, w, T, Dm_inv, area, A, s_m, s_f, alive, mu, k1, k2, kap,
                     x[i, d] = x0[i, d] + frac * (x_end[i, d] - x0[i, d])
                 else:
                     x[i, d] += dt * v[i, d]
-        fwd = (first + it) % 2 == 0  # alternate sweep direction to reduce ordering bias
-        for j in range(m):
-            e = order[j] if fwd else order[m - 1 - j]
-            if not alive[e]:
-                continue
-            for k in range(3):
-                s = s_m[e] if k == 0 else s_f[e, k - 1]
-                if s < S_MIN:
+        lam[:] = 0.0
+        for itr in range(n_iter):
+            fwd = (first + it + itr) % 2 == 0  # alternate sweep direction to reduce ordering bias
+            for j in range(m):
+                e = order[j] if fwd else order[m - 1 - j]
+                if not alive[e]:
                     continue
-                C, J = _constraint(x, T[e, 0], T[e, 1], T[e, 2], Dm_inv[e], A[e], k,
-                                   mu, k1, k2, kap, F, P, g)
-                if J <= 0.0:
-                    n_inv += 1
-                    break
-                if C == 0.0:
-                    continue
-                den = 0.0
-                gdx = 0.0
-                for a in range(3):
-                    i = T[e, a]
-                    for d in range(2):
-                        den += w[i, d] * g[a, d] ** 2
-                        gdx += g[a, d] * (x[i, d] - xp[i, d])
-                at = 1.0 / (area[e] * s * dt * dt)   # alpha_tilde
-                gam = beta / (area[e] * s * dt)      # alpha_tilde * beta_tilde / dt (Macklin 2016)
-                dl = (-C - gam * gdx) / ((1.0 + gam) * den + at)
-                for a in range(3):
-                    i = T[e, a]
-                    for d in range(2):
-                        x[i, d] += w[i, d] * g[a, d] * dl
+                for k in range(3):
+                    s = s_m[e] if k == 0 else s_f[e, k - 1]
+                    if s < S_MIN:
+                        continue
+                    C, J = _constraint(x, T, Dm_inv, A, e, k, mu, k1, k2, kap, F, P, g)
+                    if J <= 0.0:
+                        n_inv += 1
+                        break
+                    if C == 0.0:
+                        continue
+                    den = 0.0
+                    gdx = 0.0
+                    for a in range(3):
+                        i = T[e, a]
+                        for d in range(2):
+                            den += w[i, d] * g[a, d] ** 2
+                            gdx += g[a, d] * (x[i, d] - xp[i, d])
+                    at = 1.0 / (area[e] * s * dt * dt)   # alpha_tilde
+                    gam = beta / (area[e] * s * dt)      # alpha_tilde * beta_tilde / dt (Macklin 2016)
+                    dl = omega * (-C - at * lam[e, k] - gam * gdx) / ((1.0 + gam) * den + at)
+                    if not np.isfinite(dl):  # overflow (exp/1/J^3) in a near-degenerate element
+                        n_inv += 1
+                        break
+                    lam[e, k] += dl
+                    for a in range(3):
+                        i = T[e, a]
+                        for d in range(2):
+                            x[i, d] += w[i, d] * g[a, d] * dl
         for i in range(nn):
             for d in range(2):
                 v[i, d] = (x[i, d] - xp[i, d]) / dt
@@ -158,11 +165,14 @@ def make_state(X, T, A, rho, fixed_mask, shuffle_seed=None):
         order=np.arange(len(T)), rng=None if shuffle_seed is None else np.random.default_rng(shuffle_seed))
 
 
-def step(state, params, s_m, s_f, alive, dt, n_sub=1, targets=None, beta=0.0):
+def step(state, params, s_m, s_f, alive, dt, n_sub=1, targets=None, beta=0.0, omega=1.0, n_iter=1):
     """Advance `state` in place by dt with n_sub substeps (dt_sub = dt / n_sub).
     params: material dict (mu, k1, k2, kappa). targets (n,2): positions of the fixed DOFs at the
     end of the call, reached linearly over the substeps (None: hold). beta: XPBD stiffness-
-    proportional damping (s), default 0. Returns the number of element updates skipped for J <= 0."""
+    proportional damping (s), default 0. omega (under-relaxation of d lambda) and n_iter (Gauss-
+    Seidel sweeps per substep, lambdas accumulated) exist for the E1 stability study; defaults are
+    the verified scheme. Returns the number of element updates skipped because
+    J <= 0 or the update overflowed (also accumulated in state.n_inverted)."""
     st = state
     x_end = st.x.copy() if targets is None else np.ascontiguousarray(targets, float)
     order = st.order if st.rng is None else st.rng.permutation(len(st.T))
@@ -170,7 +180,7 @@ def step(state, params, s_m, s_f, alive, dt, n_sub=1, targets=None, beta=0.0):
                       np.ascontiguousarray(s_m, float), np.ascontiguousarray(s_f, float),
                       np.ascontiguousarray(alive, np.bool_), params["mu"], params["k1"],
                       params["k2"], params["kappa"], dt / n_sub, n_sub, x_end, st.fixed, order,
-                      st.substeps, beta)
+                      st.substeps, beta, omega, n_iter, np.zeros((len(st.T), 3)))
     st.substeps += n_sub
     st.n_inverted += n_inv
     return n_inv

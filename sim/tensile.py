@@ -8,15 +8,15 @@ from .mesh import DOGBONE
 
 def run_tensile(X, T, langer_angle, pmat, pdmg=None, grips="clamped", clamp_len=15.0,
                 gauge=(DOGBONE["grip"] + DOGBONE["taper"], DOGBONE["grip"] + DOGBONE["taper"] + DOGBONE["gauge"]),
-                w0=DOGBONE["w_gauge"], d_lam=0.0025, lam_max=1.8, stop_drop=0.5, max_stag=40, verbose=False,
-                damage_zone=(DOGBONE["grip"], DOGBONE["L"] - DOGBONE["grip"])):
+                w0=DOGBONE["w_gauge"], d_lam=0.0025, lam_max=1.8, stop_drop=0.5, max_stag=40, verbose=False, p_stop=np.inf,
+                damage_zone=(DOGBONE["grip"], DOGBONE["L"] - DOGBONE["grip"]), e0_scale=None):
     L = X[:, 0].max()
     m = len(T)
     A = fibre_dirs(langer_angle, pmat["gamma"], m)
     qs = QS(X, T, A, pmat)
     cx = X[T].mean(1)[:, 0]
     dzone = (cx > damage_zone[0]) & (cx < damage_zone[1])
-    dmg = Damage(X, T, A, pmat, pdmg, zone=dzone) if pdmg is not None else None
+    dmg = Damage(X, T, A, pmat, pdmg, zone=dzone, e0_scale=e0_scale) if pdmg is not None else None
     left, right = X[:, 0] < clamp_len + 1e-9, X[:, 0] > L - clamp_len - 1e-9
     fixed = np.zeros((len(X), 2), bool)
     fixed[left | right, 0] = True
@@ -30,7 +30,7 @@ def run_tensile(X, T, langer_angle, pmat, pdmg=None, grips="clamped", clamp_len=
     gb = np.abs(X[:, 0] - gauge[1]) < h_mark
     L_gauge = X[gb, 0].mean() - X[ga, 0].mean()
     L_free = L - 2 * clamp_len
-    zone = dzone_all = ((X[T].mean(1)[:, 0] > damage_zone[0]) & (X[T].mean(1)[:, 0] < damage_zone[1]))
+    zone = dzone
 
     x = X.copy()
     ones_f = np.ones((m, 2)); ones_m = np.ones(m); alive = np.ones(m, bool)
@@ -48,9 +48,9 @@ def run_tensile(X, T, langer_angle, pmat, pdmg=None, grips="clamped", clamp_len=
                 print("newton not converged at u=%.3f" % u)
             if dmg is None:
                 break
-            d_old = np.concatenate([dmg.d_f.ravel(), dmg.d_m])
+            d_old = dmg.d_f.copy()
             n_er = dmg.update(qs.element_F(x), qs.area)
-            if n_er == 0 and np.abs(np.concatenate([dmg.d_f.ravel(), dmg.d_m]) - d_old).max() < 1e-3:
+            if n_er == 0 and np.abs(dmg.d_f - d_old).max() < 1e-3:
                 break
         s_m, s_f, alive = dmg.factors() if dmg else (ones_m, ones_f, alive)
         f = qs.internal_force(x, s_m, s_f, alive)
@@ -70,6 +70,6 @@ def run_tensile(X, T, langer_angle, pmat, pdmg=None, grips="clamped", clamp_len=
             r = rows[-1]
             print("lam=%.4f P=%.3f Emax=%.4f I1-3=%.4f dead=%d stag=%d" % (r["lam_gauge"], P, r["Emax"], r["I1m3max"], r["n_dead"], r["stag"]))
         peak = max(peak, P)
-        if dmg is not None and P < stop_drop * peak:
+        if (dmg is not None and P < stop_drop * peak) or P > p_stop:
             break
     return rows, dict(x=x, dmg=dmg, A=A, qs=qs)

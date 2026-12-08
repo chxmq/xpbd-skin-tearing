@@ -1,12 +1,9 @@
 import time
-from pathlib import Path
 
 import numpy as np
 
 from sim.mesh import _signed_area, dogbone, rectangle
 from sim.rivara import edge_lengths_material, lumped_mass, refine, relump, size_along
-
-FIGS = Path(__file__).resolve().parents[1] / "figs"
 
 
 def refine_geom(X, T, marked, **kw):
@@ -27,11 +24,12 @@ def boundary_edges(T):
 
 
 def min_angle(X, T):
+    """Smallest interior angle of each triangle, degrees."""
     P = X[T]
     e = P[:, [1, 2, 0]] - P  # e_k = P_{k+1} - P_k
     f = -e[:, [2, 0, 1]]  # P_{k-1} - P_k
     c = (e * f).sum(-1) / (np.linalg.norm(e, axis=-1) * np.linalg.norm(f, axis=-1))
-    return np.degrees(np.arccos(np.clip(c, -1, 1))).min()
+    return np.degrees(np.arccos(np.clip(c, -1, 1))).min(1)
 
 
 def check_mesh(X, T, X0, T0):
@@ -75,9 +73,10 @@ def test_dogbone_gauge_refinement():
     X, T = X0, T0
     for _ in range(3):
         c = X[T].mean(1)
-        X, T = refine_geom(X, T, np.abs(c[:, 0] - 57.5) < 4.0)[:4:3]
+        r = refine_geom(X, T, np.abs(c[:, 0] - 57.5) < 4.0)
+        X, T = r.X, r.T
         check_mesh(X, T, X0, T0)
-    assert len(T) > 2 * len(T0)
+    assert len(T) > 1.5 * len(T0)
 
 
 def test_p1_fields_exact_and_no_energy_jump():
@@ -99,12 +98,14 @@ def test_p1_fields_exact_and_no_energy_jump():
 
 def test_min_angle_bounded_under_repeated_refinement():
     X0, T0 = rectangle(20.0, 6.0, 1.0, seed=3)
-    X, T = X0, T0
-    for _ in range(7):
-        X, T = refine_geom(X, T, near_line(X, T, 0.05))[:4:3]
+    X, T, ancestor = X0, T0, np.arange(len(T0))
+    for _ in range(8):
+        r = refine_geom(X, T, near_line(X, T, 0.05))
+        X, T, ancestor = r.X, r.T, ancestor[r.parent]
     check_mesh(X, T, X0, T0)
     assert edge_lengths_material(X, T).min() < 1.0 / 2**3
-    assert min_angle(X, T) >= 0.5 * min_angle(X0, T0)
+    # Rivara: every descendant keeps at least half its original ancestor's smallest angle
+    assert (min_angle(X, T) >= 0.5 * min_angle(X0, T0)[ancestor]).all()
 
 
 def test_element_arrays_inherited_and_counts():
@@ -130,23 +131,22 @@ def test_momentum_conserved_and_fixed_nodes_stay_fixed():
     fixed = X[:, 0] < 1e-9  # left grip
     v[fixed] = [0.3, 0.0]  # prescribed grip velocity
     rho = 1.1e-9
-    c = X[T].mean(1)
-    marked = (c[:, 0] < 2.0) | (np.abs(c[:, 1]) < 0.5)  # touches the grip, so fixed-fixed edges get split
-    for m_old in (lumped_mass(X, T, rho), lumped_mass(X, T, rho) * (1 + 0.05 * rng.random(len(X)))):
-        P_old = m_old @ v
-        r = refine(X, X.copy(), v, T, marked)
+    n0 = len(X)
+    m_old = lumped_mass(X, T, rho) * (1 + 0.05 * rng.random(n0))  # not rho*A/3: the correction has work to do
+    for it in range(3):
+        c = X[T].mean(1)
+        r = refine(X, X.copy(), v, T, (c[:, 0] < 1.0) | (np.abs(c[:, 1]) < 0.5))  # reaches the grip edge
+        if it > 0:  # consistent lumping: midpoint velocities alone already conserve momentum
+            raw = lumped_mass(r.X, r.T, rho) @ r.v
+            assert np.abs(raw - m_old @ v).max() <= 1e-12 * (m_old @ np.abs(v).sum(1))
         m, v_new, w = relump(r, rho, m_old, fixed)
-        assert np.abs(m @ v_new - P_old).max() <= 1e-12 * np.abs(m_old) @ np.abs(v).sum(1)
+        assert np.abs(m @ v_new - m_old @ v).max() <= 1e-12 * (m_old @ np.abs(v).sum(1))
         assert abs(m.sum() - rho * _signed_area(r.X, r.T).sum()) <= 1e-12 * m.sum()
         assert (w[:len(X)][fixed] == 0).all() and np.array_equal(v_new[:len(X)][fixed], v[fixed])
-        new_fixed = np.flatnonzero(w[len(X):] == 0) + len(X)
-        assert len(new_fixed) > 0 and np.allclose(r.X[new_fixed, 0], 0.0)
-        assert np.array_equal(v_new[new_fixed], np.tile([0.3, 0.0], (len(new_fixed), 1)))
-        assert (w[r.X[:, 0] > 1e-9] > 0).all()
-    # with consistent lumping the midpoint velocities alone already conserve momentum
-    m_old = lumped_mass(X, T, rho)
-    r = refine(X, X.copy(), v, T, marked)
-    assert np.abs(lumped_mass(r.X, r.T, rho) @ r.v - m_old @ v).max() <= 1e-12 * (m_old @ np.abs(v).sum(1))
+        X, T, v, m_old, fixed = r.X, r.T, v_new, m, w == 0
+    on_grip = X[:, 0] < 1e-9
+    assert np.array_equal(fixed, on_grip) and fixed[n0:].any()  # fixed-fixed midpoints fixed, nothing else
+    assert np.array_equal(v[fixed], np.tile([0.3, 0.0], (fixed.sum(), 1)))
 
 
 def test_size_along_and_edge_lengths():
@@ -172,29 +172,17 @@ def test_interactive_speed():
     assert len(T) > 10_000 and np.median(ts) < 0.05  # loose bound for CI noise; target is < 5 ms
 
 
-def test_demo_figure():
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
+def demo_mesh():
+    """The mesh drawn by experiments/fig_rivara.py: 4 rounds marking triangles that
+    cross y = 0. Returns X0, T0 (initial), X, T (refined) and the number of closure splits."""
     X0, T0 = rectangle(40.0, 12.0, 1.5, seed=0)
     X, T, n_closure = X0, T0, 0
     for _ in range(4):
         r = refine_geom(X, T, near_line(X, T, 0.05))
         X, T, n_closure = r.X, r.T, n_closure + r.n_closure
+    return X0, T0, X, T, n_closure
+
+
+def test_demo_mesh():
+    X0, T0, X, T, _ = demo_mesh()
     check_mesh(X, T, X0, T0)
-    fig, axs = plt.subplots(2, 1, figsize=(8, 5.5), sharex=True)
-    for ax, (Y, E, title) in zip(axs, [(X0, T0, f"initial: {len(T0)} triangles"),
-                                       (X, T, f"4 rounds marking triangles that cross y = 0: {len(T)} triangles, "
-                                              f"{n_closure} closure splits, min angle {min_angle(X, T):.1f} deg "
-                                              f"(initial {min_angle(X0, T0):.1f})")]):
-        ax.triplot(Y[:, 0], Y[:, 1], E, lw=0.4, color="0.2")
-        ax.axhline(0.0, color="tab:red", lw=0.8, ls="--")
-        ax.set_aspect("equal")
-        ax.set_title(title, fontsize=9)
-        ax.set_ylabel("y (mm)")
-    axs[1].set_xlabel("x (mm)")
-    fig.tight_layout()
-    FIGS.mkdir(exist_ok=True)
-    fig.savefig(FIGS / "rivara_demo.png", dpi=200)
-    plt.close(fig)

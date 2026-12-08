@@ -73,3 +73,72 @@ def dogbone(h_gauge=0.5, h_grip=2.0, seed=0):
 
 def rectangle(L, W, h, seed=0):
     return strip(L, lambda x: np.full_like(np.asarray(x, float), W), lambda x: h, seed)
+
+
+def sent(L=30.0, W=15.0, a=4.5, h=0.5, h_far=None, band=6.0, nw=0.3, seed=0, tip_radius=None):
+    """Single-edge-notch tension strip: load along x, slit of width nw from the y=-W/2 edge at x=L/2
+    up to y=-W/2+a. Fine size h within |x-L/2|<band, graded to h_far outside.
+    tip_radius: blunt U-notch (slit width 2r ending in a semicircle centred at y = -W/2+a-r)."""
+    if tip_radius is not None:
+        return _sent_blunt(L, W, a, h, h_far, band, tip_radius, seed)
+    h_far = h_far or 3 * h
+    xc, tip = L / 2, -W / 2 + a
+
+    def h_fn(x):
+        dist = max(abs(x - xc) - band, 0.0)
+        return min(h_far, h + dist * (h_far - h) / 4.0)
+
+    X, _ = strip(L, lambda x: np.full_like(np.asarray(x, float), W), h_fn, seed)
+    hx = np.array([h_fn(v) for v in X[:, 0]])
+    keep = ~((np.abs(X[:, 0] - xc) < nw / 2 + 0.3 * hx) & (X[:, 1] < tip + 0.3 * hx))
+    ys = np.linspace(-W / 2, tip, max(2, int(round(a / h)) + 1))
+    face = np.vstack([np.column_stack([np.full_like(ys, xc - nw / 2), ys]),
+                      np.column_stack([np.full_like(ys, xc + nw / 2), ys])])
+    X = np.vstack([X[keep], face])
+    T = Delaunay(X).simplices
+    c = X[T].mean(1)
+    inside = (np.abs(c[:, 0] - xc) < nw / 2) & (c[:, 1] < tip)
+    # drop any triangle with an edge bridging the slit below the tip
+    P = X[T]
+    bridge = np.zeros(len(T), bool)
+    for i, j in ((0, 1), (1, 2), (2, 0)):
+        p, q = P[:, i], P[:, j]
+        cross = ((p[:, 0] <= xc - nw / 2 + 1e-9) & (q[:, 0] >= xc + nw / 2 - 1e-9)) | \
+                ((q[:, 0] <= xc - nw / 2 + 1e-9) & (p[:, 0] >= xc + nw / 2 - 1e-9))
+        yx = p[:, 1] + (xc - p[:, 0]) * (q[:, 1] - p[:, 1]) / np.where(q[:, 0] != p[:, 0], q[:, 0] - p[:, 0], 1.0)
+        bridge |= cross & (yx < tip - 1e-9)
+    return _clean(X, T[~inside & ~bridge])
+
+
+def trouser(L=40.0, W=10.0, a=10.0, h=0.4, h_far=None, band=2.5, nw=0.3, seed=0):
+    """In-plane trouser-tear strip: slit of width nw along y=0 from x=0 to x=a; fine band |y|<band.
+    Built from `sent` in a swapped frame (x,y) = (y'+L/2, x'-W/2), then re-oriented CCW."""
+    Xs, Ts = sent(L=W, W=L, a=a, h=h, h_far=h_far, band=band, nw=nw, seed=seed)
+    X = np.column_stack([Xs[:, 1] + L / 2, Xs[:, 0] - W / 2])
+    return _clean(X, Ts)
+
+
+def _sent_blunt(L, W, a, h, h_far, band, r, seed):
+    h_far = h_far or 3 * h
+    xc, yc = L / 2, -W / 2 + a - r  # semicircle centre; the notch reaches y = -W/2 + a
+
+    def h_fn(x):
+        dist = max(abs(x - xc) - band, 0.0)
+        return min(h_far, h + dist * (h_far - h) / 4.0)
+
+    def inside(P, pad=0.0):
+        x, y = P[:, 0], P[:, 1]
+        slot = (np.abs(x - xc) < r + pad) & (y < yc)
+        cap = (x - xc) ** 2 + (y - yc) ** 2 < (r + pad) ** 2
+        return slot | cap
+
+    X, _ = strip(L, lambda x: np.full_like(np.asarray(x, float), W), h_fn, seed)
+    X = X[~inside(X, pad=0.3 * h)]
+    hl = min(h, r * np.pi / 6)  # at least ~6 segments on the semicircle
+    ys = np.linspace(-W / 2, yc, max(2, int(np.ceil((yc + W / 2) / hl)) + 1))
+    th = np.linspace(np.pi, 0.0, max(7, int(np.ceil(np.pi * r / hl)) + 1))
+    bnd = np.vstack([np.column_stack([np.full_like(ys, xc - r), ys]), np.column_stack([np.full_like(ys, xc + r), ys]),
+                     np.column_stack([xc + r * np.cos(th), yc + r * np.sin(th)])])
+    X = np.vstack([X, bnd])
+    T = Delaunay(X).simplices
+    return _clean(X, T[~inside(X[T].mean(1))])

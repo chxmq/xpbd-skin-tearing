@@ -41,7 +41,7 @@ def energy_parts(F, A, p):
     I4 = np.einsum("nfi,nfi->nf", Fa, Fa)
     E = kap * I1[:, None] + (1.0 - 3.0 * kap) * I4 - 1.0
     on = E > 0.0
-    ex = np.exp(k2 * E**2)
+    ex = np.exp(np.minimum(k2 * E**2, 60.0))  # cap only reached at E > 21 (unphysical); avoids overflow in line searches
     psi_f = np.where(on, mu * k1 / (2.0 * k2) * (ex - 1.0), 0.0)
     coef = np.where(on, mu * k1 * E * ex, 0.0)  # d psi_f / dE
     dI4 = 2.0 * np.einsum("nfi,nfj->nfij", Fa, A)

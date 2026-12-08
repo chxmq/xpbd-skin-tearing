@@ -14,7 +14,7 @@ def random_F(n, scale):
 
 
 def test_term_matches_energy_parts():
-    F = np.concatenate([random_F(200, 0.05), random_F(200, 0.3)])
+    F = np.concatenate([random_F(200, 0.05), random_F(200, 0.3), [np.diag([8.0, 0.3])]])  # last: exp cap
     A = fibre_dirs(rng.uniform(0, np.pi), P["gamma"], len(F))
     psi_m, psi_f, dpsi_m, dpsi_f, _, E = energy_parts(F, A, P)
     assert (E > 0).any() and (E <= 0).any()  # both fibre states covered
@@ -33,9 +33,12 @@ def _tri():
     return X, np.linalg.inv(Dm), 0.5 * np.linalg.det(Dm)
 
 
+TRI = np.array([[0, 1, 2]])
+
+
 def _C(x, D, a, k):
     F, Pk, g = np.empty((2, 2)), np.empty((2, 2)), np.zeros((3, 2))
-    C, J = _constraint(x, 0, 1, 2, D, a, k, *ARGS, F, Pk, g)
+    C, J = _constraint(x, TRI, D[None], a[None], 0, k, *ARGS, F, Pk, g)
     return C, g
 
 
@@ -114,29 +117,32 @@ def test_reaction_is_energy_gradient():
 
 def test_rest_and_rigid_translation_preserved():
     X, T, A, s_m, s_f, alive = _strip()
-    st = make_state(X, T, A, 1.1e-9, np.zeros(len(X), bool))
-    st.v[:] = [3.0, -1.0]
-    step(st, P, s_m, s_f, alive, 1e-3, 10)
-    assert np.allclose(st.x, X + np.array([3.0, -1.0]) * 1e-3, atol=1e-12)
-    assert st.n_inverted == 0
+    for seed, beta in ((None, 0.0), (0, 1e-6)):  # also the shuffled order and damping paths
+        st = make_state(X, T, A, 1.1e-9, np.zeros(len(X), bool), shuffle_seed=seed)
+        st.v[:] = [3.0, -1.0]
+        step(st, P, s_m, s_f, alive, 1e-3, 10, beta=beta)
+        assert np.allclose(st.x, X + np.array([3.0, -1.0]) * 1e-3, atol=1e-12)
+        assert st.n_inverted == 0
 
 
-def test_held_stretch_relaxes_to_uniaxial_closed_form():
-    # 90 deg strip, sliding grips held at stretch 1.2: converged XPBD = Eq. (10)-(11)
+def test_slow_pull_matches_uniaxial_closed_form():
+    # 90 deg strip, sliding grips, slow cosine-eased pull to stretch 1.2 vs Eqs. (10)-(11)
     from sim.material import analytic_uniaxial
     X, T = mesh.rectangle(4.0, 2.0, 0.5, seed=0)
-    A = fibre_dirs(np.pi / 2, P["gamma"], len(T))
-    left, right = X[:, 0] < 1e-9, X[:, 0] > 4.0 - 1e-9
+    left, right = np.flatnonzero(X[:, 0] < 1e-9), np.flatnonzero(X[:, 0] > 4.0 - 1e-9)
     fixed = np.zeros((len(X), 2), bool)
-    fixed[left | right, 0] = True
-    fixed[np.flatnonzero(left)[np.argmin(np.abs(X[left, 1]))], 1] = True
-    st = make_state(X, T, A, 1.1e-9, fixed)
+    fixed[left, 0] = fixed[right, 0] = True
+    fixed[left[np.argmin(np.abs(X[left, 1]))], 1] = True
+    st = make_state(X, T, fibre_dirs(np.pi / 2, P["gamma"], len(T)), 1.1e-9, fixed)
     m = len(T)
     s_m, s_f, alive = np.ones(m), np.ones((m, 2)), np.ones(m, bool)
-    l2 = analytic_uniaxial(1.2, P, np.pi / 2 - P["gamma"])[0]
-    st.x = X * [1.2, l2 * 0.97]  # start near, but off, the solution
-    for _ in range(40):
-        step(st, P, s_m, s_f, alive, 2e-5, 200)
-    Pnom = reaction_force(st, P, s_m, s_f, alive, np.flatnonzero(right))[0] / 2.0
+    n = 100
+    for j in range(1, n + 1):
+        tg = st.x.copy()
+        tg[right, 0] = 4.0 * (1 + 0.1 * (1 - np.cos(np.pi * j / n)))
+        step(st, P, s_m, s_f, alive, 1e-2 / n, 1000, tg)  # dt_sub = 1e-7 s
+    U, K = energies(st, P, s_m, s_f, alive)
+    Pnom = reaction_force(st, P, s_m, s_f, alive, right)[0] / 2.0
     ref = analytic_uniaxial(1.2, P, np.pi / 2 - P["gamma"])[2]
-    assert abs(Pnom / ref - 1) < 0.02, (Pnom, ref)
+    assert K < 0.01 * U and st.n_inverted == 0
+    assert abs(Pnom / ref - 1) < 0.01, (Pnom, ref)

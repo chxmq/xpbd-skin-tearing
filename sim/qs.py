@@ -46,7 +46,7 @@ class QS:
         np.add.at(G, self.dofs.ravel(), g.ravel())
         return (np.inf if bad.any() else e.sum()), G
 
-    def hessian(self, x, s_m, s_f, alive, delta=1e-6):
+    def hessian(self, x, s_m, s_f, alive, delta=1e-6, project=True):
         xl = x.ravel()[self.dofs]
         m = len(xl)
         Ke = np.empty((m, 6, 6))
@@ -55,36 +55,49 @@ class QS:
             xp[:, k] += delta; xm[:, k] -= delta
             Ke[:, :, k] = (self._eg(xp, s_m, s_f, alive)[1] - self._eg(xm, s_m, s_f, alive)[1]) / (2 * delta)
         Ke = 0.5 * (Ke + Ke.transpose(0, 2, 1))
-        w, V = np.linalg.eigh(Ke)
-        Ke = (V * np.maximum(w, 0.0)[:, None, :]) @ V.transpose(0, 2, 1)  # PSD projection
+        if project:  # PSD projection (robust far from equilibrium, slows the final convergence)
+            w, V = np.linalg.eigh(Ke)
+            Ke = (V * np.maximum(w, 0.0)[:, None, :]) @ V.transpose(0, 2, 1)
         n = x.size
         return sp.csr_matrix((Ke.ravel(), (self.rows, self.cols)), shape=(n, n))
 
     # ---- Newton solve with Dirichlet DOFs ----
-    def solve(self, x, fixed, s_m, s_f, alive, tol=1e-7, maxit=60):
-        """x: (n,2) initial guess with fixed DOFs already at their targets; fixed: (2n,) bool."""
+    def solve(self, x, fixed, s_m, s_f, alive, tol=1e-7, maxit=40):
+        """Newton with exact (FD) Hessian; falls back to the PSD-projected Hessian when the exact one
+        does not give a descent direction. Converged when the free-DOF force residual is below
+        tol * (total internal force magnitude). x: (n,2) with fixed DOFs at their targets."""
         x = x.copy()
-        free = ~fixed
+        # nodes no longer attached to any live element are frozen (orphans after erosion)
+        live = alive & ((s_m > 1e-9) | (s_f > 1e-9).any(1))
+        attached = np.zeros(len(x), bool)
+        attached[self.T[live].ravel()] = True
+        free = ~fixed & np.repeat(attached, 2)
         e, g = self.energy_grad(x, s_m, s_f, alive)
-        scale = max(1.0, np.abs(g[free]).max())
         for it in range(maxit):
-            if np.abs(g[free]).max() < tol * scale:
+            fscale = max(np.abs(g).sum(), 1e-12)
+            res = np.abs(g[free]).max()
+            if res < tol * fscale:
                 return x, it, True
-            K = self.hessian(x, s_m, s_f, alive)[free][:, free]
-            K = K + sp.identity(K.shape[0]) * 1e-10 * K.diagonal().max()
             dx = np.zeros(x.size)
-            dx[free] = -spsolve(K.tocsc(), g[free])
+            for project in (False, True):
+                K = self.hessian(x, s_m, s_f, alive, project=project)[free][:, free]
+                K = K + sp.identity(K.shape[0]) * 1e-9 * K.diagonal().max()  # tiny shift: nearly-failed elements
+                dx[free] = -spsolve(K.tocsc(), g[free])
+                if np.all(np.isfinite(dx)) and g @ dx < 0:
+                    break
             t = 1.0
-            while t > 1e-8:
+            while t > 1e-6:
                 xn = (x.ravel() + t * dx).reshape(x.shape)
                 en, gn = self.energy_grad(xn, s_m, s_f, alive)
-                if en <= e + 1e-4 * t * (g @ dx):
+                # Armijo on energy; near convergence energy differences hit round-off, so also
+                # accept a step that reduces the force residual while energy is unchanged to 1e-12.
+                if en <= e + 1e-4 * t * (g @ dx) or (abs(en - e) <= 1e-12 * abs(e) and np.abs(gn[free]).max() < res):
                     break
                 t *= 0.5
-            if t <= 1e-8:
+            if t <= 1e-6:
                 return x, it, False
             x, e, g = xn, en, gn
-        return x, maxit, np.abs(g[free]).max() < tol * scale
+        return x, maxit, np.abs(g[free]).max() < tol * max(np.abs(g).sum(), 1e-12)
 
     def element_F(self, x):
         return self._F(x.ravel()[self.dofs])

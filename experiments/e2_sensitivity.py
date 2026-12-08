@@ -16,6 +16,7 @@ from multiprocessing import Pool
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import e2_calibration as e2  # before numpy: it pins BLAS to one thread
 import numpy as np
+from scipy.optimize import brentq
 
 OUT, MD = e2.RES / "e2_sensitivity.json", e2.RES / "e2_sensitivity.md"
 CAL = json.load(open(e2.RES / "e2_calibration.json"))["goh_Middle"]
@@ -126,8 +127,8 @@ def report(curves, post=None):
     def rng(a, q):
         return "[%.*f, %.*f]" % (QS[q][2], CI[a][q][0], QS[q][2], CI[a][q][1])
 
-    def held(a, q):  # largest |offset| up to which a calibration target stays inside its interval
-        return max(d for d in OFFSETS if d >= 0 and all(inci(S(a, e), a, q) for e in range(0, d + 1, 2)))
+    def held(a, q):  # largest |offset| up to which a calibration target stays inside its interval (nan: not even at 0)
+        return max((d for d in OFFSETS if d >= 0 and all(inci(S(a, e), a, q) for e in range(0, d + 1, 2))), default=np.nan)
 
     A, P3 = e2.ANGLES, list(QS)[:3]
     full = {a: np.array(json.load(open(e2.RES / f"e2_full_goh_Middle_{a}.json"))["curve"]) for a in A}
@@ -152,7 +153,16 @@ def report(curves, post=None):
     bad_used = [k for k, c in curves.items() if surrogate(c)["unconverged"]]
     fs_in = [d for d in OFFSETS if inci(S(45, d), 45, "fail_stretch")]
     mod_out = [d for d in OFFSETS if not inci(S(45, d), 45, "modulus")]
-    need = max(d for d in OFFSETS if d >= 0 and S(0, d)["UTS"] >= lo)  # bisector-to-load angle that reaches the interval
+    need = max((d for d in OFFSETS if d >= 0 and S(0, d)["UTS"] >= lo), default=np.nan)  # bisector-to-load angle that reaches the interval (capped by the sweep)
+    fd = {a: int(np.argmax(full[a][:, 3] > 0)) for a in A}  # first row of each full run with dissipated energy
+    # FM tying M: if the fibre route does not govern at the 0 and 90 deg onsets, every E0 above the largest fibre
+    # strain there gives the same calibration objective; the 45 deg surrogate UTS across that range
+    ec = {a: e2.load_elastic("goh", a) for a in A}
+    e0_min = max(float(np.interp(e2.onset(ec[a], np.inf, C0)[0], ec[a]["lam"], ec[a]["E"])) for a in (0, 90))
+    u_e0 = lambda e: e2.onset(ec[45], e, C0)[1]
+    flat = None if e0_min > E0 else dict(
+        E0_min=e0_min, UTS45_at_E0_min=u_e0(e0_min), UTS45_at_fit=u_e0(E0), UTS45_M=u_e0(np.inf),
+        E0_UTS45_leaves_CI=brentq(lambda e: u_e0(e) - hi, e0_min, 2.0) if u_e0(e0_min) < hi < u_e0(2.0) else np.nan)
     res = dict(
         fixed=dict(model=CAL["selected"], E0=E0, c0=C0, kappa=K0, G=e2.G_REF, d_lam=D_LAM, h=e2.H_EL),
         source=dict(surrogate="sections 1-3 (elastic dog-bone run cut at first onset)", full="section 4 (stored runs)",
@@ -166,18 +176,22 @@ def report(curves, post=None):
         kappa_45deg=kap, grips=dict(clamped={a: S(a) for a in A}, sliding=sl),
         G=dict(full_runs_done=False, surrogate_45deg_any_G=S(45),
                stored_full_G2={a: dict(P_peak=full[a][pk[a], 1], dissipated_at_peak=full[a][pk[a], 3],
-                                       P_next_step=full[a][pk[a] + 1, 1]) for a in A}),
+                                       P_next_step=full[a][pk[a] + 1, 1], first_dissipation_row=fd[a], peak_row=pk[a],
+                                       P_first_dissipation=full[a][fd[a], 1], lam_first_dissipation=full[a][fd[a], 0]) for a in A}),
         clamp_to_clamp_full={a: dict(gauge=fg[a], clamp=fc[a]) for a in A},
         newton=dict(unconverged_steps=n_bad, cases_with_unconverged_step_in_modulus_range=bad_used),
-        conclusion=dict(any_variation_inside_45_UTS_CI=bool(inside or lo <= best <= hi), largest_45_UTS=best,
-                        verdict="weakens"),
+        calibration_flat_E0=flat,
+        conclusion=dict(any_variation_inside_45_UTS_CI=bool(inside or lo <= best <= hi), largest_45_UTS=best),
         curves=curves, **({"exploratory": post} if post else {}))
     OUT.write_text(json.dumps(res, default=float))  # dumps first: a failed dump must not truncate the cache
 
     # the written verdict below holds only for this outcome; fail loudly if a rerun changes it
-    assert not inside and best < lo and u45[top] == best and wmean[45]["UTS"] < u45[0] and u45[-4] > u45[0]
+    assert inside and best > hi and wmean[45]["UTS"] < u45[0]       # 45 deg UTS inside for some offsets, above for others
+    assert not FIT["all_inside"] and flat and np.isfinite(flat["E0_UTS45_leaves_CI"])  # calibration not met; E0 not identified
     assert all(surrogate(c)["onset_converged"] for c in curves.values())  # no UTS or failure stretch from a failed solve
-    assert all(S(a, d)["mode"] == "fibre" for a in (0, 45) for d in OFFSETS)
+    io = lambda m, a, q: "inside" if inci(m, a, q) else "outside"
+    hs = lambda v: "not even at δ = 0" if np.isnan(v) else f"up to ±{v:g}°"
+    ifb = {a: [d for d in OFFSETS if (a == 45 or d >= 0) and S(a, d)["mode"] == "inter-fibre"] for a in A}
     m45, f45 = S(45), fg[45]
     L = ["# E2 secondary analyses: sensitivity of the held-out 45° prediction", "",
          "Written by `experiments/e2_sensitivity.py`. These are the secondary analyses listed in "
@@ -207,40 +221,35 @@ def report(curves, post=None):
               "0°: modulus", "90°: UTS", "90°: stretch", "90°: modulus"],
              [[f"{d:+d}", f"{4 + d}, {86 + d}"] + [cell(S(a, d), a, q) for a in (45, 0, 90) for q in P3] for d in OFFSETS]
              + [["mean", "δ ~ N(0, 14°)"] + [cell(wmean[a], a, q) for a in (45, 0, 90) for q in P3]])
-    L += [f"- **45° UTS inside {rng(45, 'UTS')} MPa: for no offset.** The largest value is {u45[top]:.2f} MPa at "
-          f"δ = {top:+d}°, {lo - u45[top]:.2f} MPa below the lower bound. The smallest is {u45[low]:.2f} MPa at δ = {low:+d}°.",
-          f"- With one family exactly on the load axis (δ = −4°) the UTS is {u45[-4]:.2f} MPa. This is a local maximum, "
-          f"higher than the {u45[0]:.2f} MPa at zero offset.",
-          f"- The same runs show what would be needed. The UTS exceeds {lo:.2f} MPa only when the bisector is within "
-          f"{need}° of the load (0° columns: {S(0, need)['UTS']:.2f} MPa at {need}°, {S(0, need + 2)['UTS']:.2f} MPa at "
-          f"{need + 2}°). For a 45° specimen that is an offset of −{45 - need}° or beyond, "
-          f"{(45 - need) / SD:.1f} standard deviations. Towards 90° it never does ({S(90)['UTS']:.2f} MPa at most).",
+    L += [f"- **45° UTS inside {rng(45, 'UTS')} MPa for δ = " + ", ".join(f"{d:+d}°" for d in inside) + ".** "
+          f"Over the sweep it runs from {u45[low]:.2f} MPa (δ = {low:+d}°) to {u45[top]:.2f} MPa (δ = {top:+d}°); "
+          f"at zero offset it is {u45[0]:.2f} MPa, and with one family exactly on the load axis (δ = −4°) {u45[-4]:.2f} MPa.",
           f"- 45° failure stretch inside {rng(45, 'fail_stretch')}: only at δ = "
-          + ", ".join(f"{d:+d}° ({S(45, d)['fail_stretch']:.3f})" for d in fs_in) + ", where the UTS is outside. "
+          + ", ".join(f"{d:+d}° ({S(45, d)['fail_stretch']:.3f}, UTS {io(S(45, d), 45, 'UTS')})" for d in fs_in) + ". "
           f"45° modulus outside {rng(45, 'modulus')} MPa at δ = " + ", ".join(f"{d:+d}°" for d in mod_out) + ".",
-          f"- Mean over the offsets (normal, SD {SD:g}°, cut at ±28°): 45° UTS {wmean[45]['UTS']:.2f} MPa, lower than at "
-          f"zero offset; 0° UTS {wmean[0]['UTS']:.2f} MPa (interval {rng(0, 'UTS')}); 90° UTS {wmean[90]['UTS']:.2f} MPa "
-          f"(interval {rng(90, 'UTS')}).",
-          f"- Calibration specimens: the 0° UTS falls from {S(0)['UTS']:.2f} to {S(0, 10)['UTS']:.2f} MPa at ±10° and "
-          f"{S(0, 28)['UTS']:.2f} MPa at ±28°. Each target stays inside its interval up to: 0° UTS ±{hold['0_UTS']}°, "
-          f"0° failure stretch ±{hold['0_fail_stretch']}°, 90° UTS ±{hold['90_UTS']}°, 90° failure stretch "
-          f"±{hold['90_fail_stretch']}°. All four hold only for |δ| ≤ {min(hold.values())}°.",
-          f"- Onset is by fibre rupture in every 45° and 0° case. At 90° it is inter-fibre for |δ| ≤ "
-          f"{max(d for d in OFFSETS if S(90, d)['mode'] == 'inter-fibre')}° and fibre rupture beyond.",
+          f"- Mean over the offsets (normal, SD {SD:g}°, cut at ±28°): 45° UTS {wmean[45]['UTS']:.2f} MPa "
+          f"({io(wmean[45], 45, 'UTS')}), lower than at zero offset; 0° UTS {wmean[0]['UTS']:.2f} MPa (interval "
+          f"{rng(0, 'UTS')}); 90° UTS {wmean[90]['UTS']:.2f} MPa (interval {rng(90, 'UTS')}).",
+          f"- Calibration specimens (E0 and c0 fixed): the 0° UTS is {S(0)['UTS']:.2f} MPa at zero offset, "
+          f"{S(0, 10)['UTS']:.2f} MPa at ±10° and {S(0, 28)['UTS']:.2f} MPa at ±28°. Each target is inside its interval: "
+          f"0° UTS {hs(hold['0_UTS'])}, 0° failure stretch {hs(hold['0_fail_stretch'])}, 90° UTS {hs(hold['90_UTS'])}, "
+          f"90° failure stretch {hs(hold['90_fail_stretch'])}. The four are not all inside even at zero offset.",
+          "- Onset is inter-fibre at " + "; ".join(f"{a}°: {'δ' if a == 45 else '|δ|'} = " + (", ".join(f"{d:g}°" for d in ifb[a]) or "none")
+                                               for a in A) + ", and by fibre rupture elsewhere.",
           "- The 0° and 90° specimens are mirror-symmetric in δ, so they were run for δ ≥ 0 only. One run at δ = −28° "
           f"(0° specimen) checks this on the unsymmetric mesh: UTS {mir[-28]['UTS']:.2f} against {mir[28]['UTS']:.2f} MPa "
           f"({100 * (mir[-28]['UTS'] / mir[28]['UTS'] - 1):+.1f}%), failure stretch {mir[-28]['fail_stretch']:.3f} against "
           f"{mir[28]['fail_stretch']:.3f}. Read off-axis UTS values as good to about 5%.",
-          f"- The Newton solver missed its tolerance in {n_bad} load steps over the {len(curves)} runs, all early in the "
-          "loading. None is next to an onset, so no UTS or failure stretch depends on one (asserted). One such step "
-          f"lies in the range that sets a modulus (above half the UTS), in run {', '.join(bad_used)} "
-          "(angle_offset_κ_grips); the stored curve is smooth through it.", "",
+          f"- The Newton solver missed its tolerance in {n_bad} load steps over the {len(curves)} runs. None is next to an "
+          "onset, so no UTS or failure stretch depends on one (asserted), and "
+          + (f"one lies in the range that sets a modulus (above half the UTS), in run {', '.join(bad_used)} "
+             "(angle_offset_κ_grips)." if bad_used else "none lies in the range that sets a modulus (above half the UTS)."), "",
           "## 2. κ at 45° (surrogate)", ""]
     L += tab(["κ", "source", "UTS", "failure stretch", "modulus", "onset"],
              [[f"{k:.4f}", n] + [cell(kap[k], 45, q) for q in P3] + [kap[k]["mode"]] for k, n in
               zip(KAPPAS, ("lowest in Table 1", "used (mean of Table 1)", "fitted parallel specimen (Table 2)", "highest in Table 1"))])
-    L += [f"UTS moves from {kap[KAPPAS[0]]['UTS']:.2f} to {kap[KAPPAS[-1]]['UTS']:.2f} MPa over the measured range of κ. "
-          f"None of the values is inside {rng(45, 'UTS')} MPa.", "",
+    L += [f"UTS moves from {kap[KAPPAS[0]]['UTS']:.2f} to {kap[KAPPAS[-1]]['UTS']:.2f} MPa over the measured range of κ; "
+          f"{sum(inci(kap[k], 45, 'UTS') for k in KAPPAS)} of the {len(KAPPAS)} values are inside {rng(45, 'UTS')} MPa.", "",
           "## 3. G = 1 and 4 N/mm, and sliding grips", "",
           "The protocol defines these as full dog-bone simulations (`full_extra` in `e2_calibration.py`). They were "
           "**not run**. The first 6 load steps of the 45° full configuration took 93 s on one core with the other jobs "
@@ -248,53 +257,49 @@ def report(curves, post=None):
           f"{len(full[45])} steps, which gives 20 to 30 minutes, at or above the 20-minute limit set for this task. "
           f"The 0° and 90° runs have {len(full[0])} and {len(full[90])} steps. Surrogate-based estimates:", "",
           f"- **G.** G does not enter the surrogate, so its estimate is {m45['UTS']:.2f} MPa for any G (full run at "
-          f"G = 2: {f45['UTS']:.2f} MPa). In the stored full runs the dissipated energy at the peak step is "
-          f"{max(full[a][pk[a], 3] for a in A):g} at all three angles, and the load one step later is below "
-          f"{max(abs(full[a][pk[a] + 1, 1]) for a in A):.0e} MPa. The peak precedes any softening. G = 1 N/mm follows the "
-          "same path up to the first onset and softens faster, so the UTS is expected to be unchanged. G = 4 N/mm can "
-          "raise the UTS only if the specimen carries more load after the first onset. That was not measured.",
+          f"G = {e2.G_REF:g}: {f45['UTS']:.2f} MPa). In the stored full runs energy is first dissipated "
+          + "; ".join(f"at {a}° " + (f"from P = {full[a][fd[a], 1]:.2f} MPa (gauge stretch {full[a][fd[a], 0]:.3f}), before "
+                      "the peak step" if fd[a] < pk[a] else "in the peak step" if fd[a] == pk[a] else "after the peak step")
+                      for a in A)
+          + ". Where nothing is dissipated before the peak step, G = 1 N/mm follows the same path up to the peak; where "
+          "energy is dissipated earlier, G can change the UTS. G = 4 N/mm can raise the UTS only if the specimen carries "
+          "more load after the first onset. That was not measured.",
           "- **Sliding grips.** The surrogate was run with sliding grips (elastic run, same onset rule):", ""]
     L += tab(["angle", "clamped: UTS", "stretch", "modulus", "sliding: UTS", "stretch", "modulus", "onset (sliding)"],
              [[f"{a}°"] + [cell(m, a, q) for m in (S(a), sl[a]) for q in P3] + [sl[a]["mode"]] for a in A])
     L += [f"Sliding grips change the 45° UTS from {m45['UTS']:.2f} to {sl[45]['UTS']:.2f} MPa. The grips act on the "
           "elastic field, which the surrogate resolves. What is missing is the softening after onset.", ""]
     L += ["## 4. Clamp-to-clamp stretch (full, stored curves)", "",
-          "The same stored curves, with the stretch taken clamp to clamp (free length 85 mm) instead of over the 33 mm "
+          "The same stored curves, with the stretch taken clamp to clamp (free length 68 mm) instead of over the 33 mm "
           "gauge. UTS does not depend on the stretch measure.", ""]
     L += tab(["angle", "UTS", "failure stretch: gauge", "clamp", "measured interval", "modulus: gauge", "clamp",
               "measured interval", "strain energy: gauge", "clamp", "measured interval"],
              [[f"{a}°", cell(fg[a], a, "UTS")] + [x for q in ("fail_stretch", "modulus", "energy")
                                                  for x in (cell(fg[a], a, q), cell(fc[a], a, q), rng(a, q))] for a in A])
-    L += [f"Clamp to clamp, the 45° failure stretch is {fc[45]['fail_stretch']:.3f} (gauge: {fg[45]['fail_stretch']:.3f}), "
-          f"further below {rng(45, 'fail_stretch')}. The calibrated 0° and 90° failure stretches "
-          f"({fc[0]['fail_stretch']:.3f} and {fc[90]['fail_stretch']:.3f}) also leave their intervals, because the "
-          "calibration was done on gauge stretch. The source took stretch from the cross-head displacement divided by "
+    L += [f"Clamp to clamp, the failure stretch is " + ", ".join(f"{fc[a]['fail_stretch']:.3f} at {a}° (gauge "
+          f"{fg[a]['fail_stretch']:.3f}; clamp value {io(fc[a], a, 'fail_stretch')} {rng(a, 'fail_stretch')})" for a in A)
+          + ". The calibration was done on gauge stretch. The source took stretch from the cross-head displacement divided by "
           "\"the initial length\" of the specimen (`arXiv:1302.3022 (pdftotext -layout text)`, lines 206-207 and 256-257). It does "
           "not say whether that is the gauge or the clamp-to-clamp length. The protocol's alternative definition, "
           "stretch at UTS, gives the same values as the failure stretch in the stored runs (largest difference "
           f"{max(abs(fg[a]['stretch_at_UTS'] - fg[a]['fail_stretch']) for a in A):.4f}).", "",
           "## 5. Conclusion", "",
-          f"1. **No pre-specified variation brings the 45° prediction inside its interval.** UTS must reach "
-          f"{lo:.2f} MPa. Bisector offsets within ±28° give {u45[low]:.2f} to {u45[top]:.2f} MPa. κ over its measured "
-          f"range gives {kap[KAPPAS[0]]['UTS']:.2f} to {kap[KAPPAS[-1]]['UTS']:.2f} MPa. Sliding grips give "
-          f"{sl[45]['UTS']:.2f} MPa. G does not enter the surrogate, and no full run at G = 1 or 4 N/mm was made. "
-          f"The best case is {best:.2f} MPa (δ = {top:+d}°), {lo - best:.2f} MPa short. The surrogate error "
-          f"({100 * err[45]['UTS']:.0f}%) and the mesh effect ({100 * abs(mir[-28]['UTS'] / mir[28]['UTS'] - 1):.0f}%) "
-          "are small against this gap. Clamp-to-clamp stretch does not change the UTS and moves the failure stretch "
-          "further from its interval.",
-          "2. **The result weakens the statement that the failure is caused by the published fibre structure.** "
-          "The argument for it is that the fixed half-angle about the Langer line puts one family 4° from the load. "
-          f"Turning the structure anywhere within two standard deviations of the measured misalignment keeps the UTS "
-          f"at or below {u45[top]:.2f} MPa, and averaging over the misalignment lowers the prediction "
-          f"({wmean[45]['UTS']:.2f} against {u45[0]:.2f} MPa). The interval is reached only with the bisector within "
-          f"{need}° of the load, an offset of {(45 - need) / SD:.1f} standard deviations. The configuration named in "
-          f"that argument is not the weak one either: with a family exactly on the load axis the UTS is {u45[-4]:.2f} MPa, "
-          f"and the minimum of {u45[low]:.2f} MPa is at δ = {low:+d}°, with the families at {4 + low}° and {86 + low}°.",
-          f"3. **The same misalignment undoes the calibration.** With E0 and c0 fixed, the four calibration targets "
-          f"stay inside their intervals only for |δ| ≤ {min(hold.values())}°, and the 0° UTS drops to "
-          f"{S(0, 28)['UTS']:.2f} MPa at ±28°. The model gives {u45[low]:.2f} to {u45[top]:.2f} MPa whenever the "
-          f"bisector is 17° to 73° from the load, against {S(0)['UTS']:.2f} MPa at 0°. The measurements show no such "
-          f"drop: the 45° mean is {T3[45, 'Middle']['UTS_MPa']:.2f} MPa and the 0° mean {T3[0, 'Middle']['UTS_MPa']:.2f} MPa.", "",
+          f"1. **The pre-specified variations move the 45° UTS across its interval {rng(45, 'UTS')} MPa.** Bisector "
+          f"offsets within ±28° give {u45[low]:.2f} to {u45[top]:.2f} MPa, inside for δ = {inside[0]:+d}° to {inside[-1]:+d}° "
+          f"(not at every offset in between); κ over its measured range gives {kap[KAPPAS[0]]['UTS']:.2f} to "
+          f"{kap[KAPPAS[-1]]['UTS']:.2f} MPa; sliding grips give {sl[45]['UTS']:.2f} MPa ({io(sl[45], 45, 'UTS')}). G does "
+          "not enter the surrogate, and no full run at G = 1 or 4 N/mm was made. The surrogate error "
+          f"({100 * err[45]['UTS']:.0f}%) and the mesh effect ({100 * abs(mir[-28]['UTS'] / mir[28]['UTS'] - 1):.0f}%) are "
+          "small against the spread over δ.",
+          f"2. **The calibration criterion is not met.** At zero offset the 0° UTS ({S(0)['UTS']:.2f} MPa) and the 90° "
+          f"failure stretch ({S(90)['fail_stretch']:.3f}) lie outside their intervals. {CAL['selected']} was selected by the "
+          "protocol's fallback rule (lowest objective).",
+          f"3. **E0 is not identified.** Every E0 ≥ {flat['E0_min']:.3f} gives the same calibration objective, because the "
+          "fibre route does not govern at the 0° and 90° onsets. Over that range the 45° surrogate UTS runs from "
+          f"{flat['UTS45_at_E0_min']:.2f} to {flat['UTS45_M']:.2f} MPa (the value of M), and it leaves the interval above "
+          f"E0 = {flat['E0_UTS45_leaves_CI']:.3f}. At the fitted E0 = {E0:.3f} it is {flat['UTS45_at_fit']:.2f} MPa.",
+          "4. Within the pre-specified variations, and within the range of E0 that fits equally well, the 45° UTS lies "
+          "inside its interval in some cases and outside it in others.", "",
           "Still untested: a half-angle other than 41° or two unequal families (not in the protocol), offset and κ "
           "varied together, and full damage simulations of any case in sections 1 to 3."
           + (" A post hoc follow-up on where the first onset occurs is at the end of this file, under \"Exploratory "
@@ -305,7 +310,7 @@ def report(curves, post=None):
           "- G = 20 N/mm, added to the protocol as a sensitivity value on 2 December 2026, for the same reason.",
           "- The Bottom-back refit (protocol line 50) was already run and is in `results/e2_report.json`; it is not "
           "repeated here.", ""]
-    open(MD, "w").write("\n".join(L) + (post["md"] if post else ""))
+    open(MD, "w").write("\n".join(L) + (post.get("md", "") if post else ""))
     print("\n".join(L))
 
 

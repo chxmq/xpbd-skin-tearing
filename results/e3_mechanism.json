@@ -815,90 +815,108 @@
   {
    "run": "gamma0_Middle_0",
    "G": 2.0,
-   "onsets": 1258,
-   "oversized": 568,
-   "h_crit": 0.2310856720261339,
+   "onsets": 1270,
+   "oversized": 574,
+   "h_crit": 0.2151526561101626,
+   "gauge_width_median": 0.4210194590446896,
+   "gauge_share_above_h_crit": 1.0
+  },
+  {
+   "run": "gamma0_Middle_45",
+   "G": 2.0,
+   "onsets": 4660,
+   "oversized": 0,
+   "h_crit": 0.2151526561101626,
+   "gauge_width_median": 0.4210194590446896,
+   "gauge_share_above_h_crit": 1.0
+  },
+  {
+   "run": "gamma0_Middle_90",
+   "G": 2.0,
+   "onsets": 252,
+   "oversized": 0,
+   "h_crit": 0.2151526561101626,
    "gauge_width_median": 0.4210194590446896,
    "gauge_share_above_h_crit": 1.0
   },
   {
    "run": "goh_Bottom_0",
    "G": 2.0,
-   "onsets": 781,
-   "oversized": 18,
-   "h_crit": 0.7685333485395276,
+   "onsets": 811,
+   "oversized": 163,
+   "h_crit": 0.17597007820320576,
    "gauge_width_median": 0.4210194590446896,
-   "gauge_share_above_h_crit": 0.0
+   "gauge_share_above_h_crit": 1.0
   },
   {
    "run": "goh_Bottom_45",
    "G": 2.0,
-   "onsets": 177,
-   "oversized": 43,
-   "h_crit": 0.7685333485395276,
+   "onsets": 678,
+   "oversized": 280,
+   "h_crit": 0.17597007820320576,
    "gauge_width_median": 0.4210194590446896,
-   "gauge_share_above_h_crit": 0.0
+   "gauge_share_above_h_crit": 1.0
   },
   {
    "run": "goh_Bottom_90",
    "G": 2.0,
-   "onsets": 1021,
+   "onsets": 4717,
    "oversized": 3,
-   "h_crit": 0.7685333485395276,
+   "h_crit": 0.17597007820320576,
    "gauge_width_median": 0.4210194590446896,
-   "gauge_share_above_h_crit": 0.0
+   "gauge_share_above_h_crit": 1.0
   },
   {
    "run": "goh_Middle_0",
    "G": 2.0,
-   "onsets": 745,
-   "oversized": 643,
-   "h_crit": 0.3230331090303368,
+   "onsets": 573,
+   "oversized": 506,
+   "h_crit": 0.08817604137322319,
    "gauge_width_median": 0.4210194590446896,
-   "gauge_share_above_h_crit": 0.9851097178683386
+   "gauge_share_above_h_crit": 1.0
   },
   {
    "run": "goh_Middle_45",
    "G": 2.0,
-   "onsets": 283,
-   "oversized": 220,
-   "h_crit": 0.3230331090303368,
+   "onsets": 753,
+   "oversized": 434,
+   "h_crit": 0.08817604137322319,
    "gauge_width_median": 0.4210194590446896,
-   "gauge_share_above_h_crit": 0.9851097178683386
+   "gauge_share_above_h_crit": 1.0
   },
   {
    "run": "goh_Middle_90",
    "G": 2.0,
-   "onsets": 1374,
-   "oversized": 50,
-   "h_crit": 0.3230331090303368,
+   "onsets": 891,
+   "oversized": 18,
+   "h_crit": 0.08817604137322319,
    "gauge_width_median": 0.4210194590446896,
-   "gauge_share_above_h_crit": 0.9851097178683386
+   "gauge_share_above_h_crit": 1.0
   },
   {
    "run": "iso_Middle_0",
    "G": 2.0,
-   "onsets": 778,
-   "oversized": 70,
-   "h_crit": 0.6100735032154213,
+   "onsets": 686,
+   "oversized": 0,
+   "h_crit": 0.6175202507455853,
    "gauge_width_median": 0.4210194590446896,
    "gauge_share_above_h_crit": 0.0
   },
   {
    "run": "iso_Middle_45",
    "G": 2.0,
-   "onsets": 778,
-   "oversized": 70,
-   "h_crit": 0.6100735032154213,
+   "onsets": 686,
+   "oversized": 0,
+   "h_crit": 0.6175202507455853,
    "gauge_width_median": 0.4210194590446896,
    "gauge_share_above_h_crit": 0.0
   },
   {
    "run": "iso_Middle_90",
    "G": 2.0,
-   "onsets": 778,
-   "oversized": 70,
-   "h_crit": 0.6100735032154213,
+   "onsets": 686,
+   "oversized": 0,
+   "h_crit": 0.6175202507455853,
    "gauge_width_median": 0.4210194590446896,
    "gauge_share_above_h_crit": 0.0
   }

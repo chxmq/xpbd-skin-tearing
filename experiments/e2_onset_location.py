@@ -6,7 +6,7 @@ Stores its runs under "exploratory" in results/e2_sensitivity.json and writes th
 "Exploratory (post hoc)" at the end of results/e2_sensitivity.md.
 Usage: python experiments/e2_onset_location.py     (2 processes; finished runs are cached in the JSON)
 """
-import sys, json
+import sys, json, inspect
 from pathlib import Path
 from multiprocessing import Pool
 
@@ -15,6 +15,7 @@ import e2_sensitivity as s  # brings e2_calibration (one BLAS thread), the surro
 import numpy as np
 from sim.material import energy_parts
 from sim.mesh import DOGBONE, dogbone_width
+from sim.tensile import run_tensile
 
 e2 = s.e2
 ZONE = (DOGBONE["grip"], DOGBONE["L"] - DOGBONE["grip"])  # protocol damage zone, 18 to 97 mm
@@ -24,6 +25,7 @@ HALVES = (16.5, 12.0, 8.0, 4.0)        # onset regions |x - XC| < half; 16.5 mm 
 D_FULL = 0.0025                        # load step of the stored full runs (e2_calibration._full)
 BIN = 0.5                              # mm, bins along x; junctions and region ends fall on bin edges
 HEAD = "\n## Exploratory (post hoc)\n"
+CLAMP = inspect.signature(run_tensile).parameters["clamp_len"].default  # clamp edges at CLAMP and L - CLAMP
 
 
 def state(st):
@@ -88,12 +90,16 @@ def main():
             s.OUT.write_text(json.dumps(store, default=float))  # dumps first: keep the file if it fails
             print("done", tag, flush=True)
     A = e2.ANGLES
+    early = {a: bool(np.array(json.load(open(e2.RES / f"e2_full_goh_Middle_{a}.json"))["curve"])[:, 3][:peak_row(a)].any())
+             for a in A}  # full run dissipates energy before its peak row: the recomputed state is past first onset
     for a in A:  # self-check: the recomputed states sit at the onset they are meant to show
-        assert abs(runs[f"state_surr_{a}"]["state"]["crit"] - 1) < 0.01 and 1 <= runs[f"state_full_{a}"]["state"]["crit"] < 1.03
+        c = runs[f"state_full_{a}"]["state"]["crit"]
+        assert abs(runs[f"state_surr_{a}"]["state"]["crit"] - 1) < 0.01 and (1 <= c < 1.03 or early[a] and c >= 1)
         assert all(runs[f"state_{m}_{a}"]["curve"][-1][4] for m in ("full", "surr"))  # final Newton solve converged
     base = refit({a: store["curves"][s.key((a, 0, s.K0, "clamped"))] for a in A})
-    # self-check: the refit routine on the unrestricted curves returns the stored calibration
-    assert base["model"] == s.CAL["selected"] and abs(base["E0"] / s.E0 - 1) < 0.01 and abs(base["c0"] / s.C0 - 1) < 0.01, base
+    # self-check: the refit routine on the unrestricted curves returns the stored model, c0 and objective (E0 is not
+    # compared: when FM ties M the objective does not depend on E0 above the fibre strain at the 0 and 90 deg onsets)
+    assert base["model"] == s.CAL["selected"] and abs(base["c0"] / s.C0 - 1) < 0.01 and abs(base["obj"] / s.FIT["obj"] - 1) < 0.01, base
     ex["refit"] = {f"{h:g}": refit({a: runs[f"central{h:g}_{a}"]["curve"] for a in A}) for h in HALVES}
     ex["md"] = report(store["curves"], ex)
     s.OUT.write_text(json.dumps(store, default=float))
@@ -101,11 +107,21 @@ def main():
     print(ex["md"])
 
 
+def peak_row(a):
+    return int(np.array(json.load(open(e2.RES / f"e2_full_goh_Middle_{a}.json"))["curve"])[:, 1].argmax())
+
+
 def report(curves, ex):
     runs, A, P3 = ex["runs"], e2.ANGLES, list(s.QS)[:3]
 
     def cells(m, a):  # UTS, failure stretch, modulus; starred when outside the 95% CI of the measured group mean
+        if not np.isfinite(m["UTS"]):
+            return ["no onset"] * 3
         return [f"{m[q]:.{s.QS[q][2]}f}" + ("" if s.inci(m, a, q) else "\\*") for q in P3]
+
+    def n_in(f):  # calibration targets (0 and 90 deg UTS and failure stretch) inside their intervals
+        return sum(int(s.CI[a]["UTS"][0] <= f[f"surr_{a}"]["P"] <= s.CI[a]["UTS"][1])
+                   + int(s.CI[a]["fail_stretch"][0] <= f[f"surr_{a}"]["lam"] <= s.CI[a]["fail_stretch"][1]) for a in (0, 90))
 
     def tab(head, rows):
         return ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)] + ["| " + " | ".join(r) + " |" for r in rows] + [""]
@@ -126,33 +142,49 @@ def report(curves, ex):
                          element_over_midline={f"{m}_{a}": r for (m, a), r in ratio.items()},
                          E0_c0_unchanged={f"{h:g}": fix[h] for h in HALVES}, refit_45deg={f"{h:g}": ref[h] for h in HALVES})
 
+    full = {a: np.array(json.load(open(e2.RES / f"e2_full_goh_Middle_{a}.json"))["curve"]) for a in A}
+    pk, fd = {a: peak_row(a) for a in A}, {a: int(np.argmax(full[a][:, 3] > 0)) for a in A}
+    nj = [k for k, v in st.items() if v["junction"] < 3.1]   # next to a gauge-taper junction
+    cl = [k for k in st if k not in nj]                       # elsewhere: at a clamp edge (asserted)
+    where = {k: "in the taper" if k in nj else "at the clamp edge" for k in st}
+
     # the written conclusion holds only for this outcome; fail loudly if a rerun changes it
-    assert all(not v["in_gauge"] and v["junction"] < 3.1 and v["edge"] < 0.1 for v in st.values())
+    assert all(not v["in_gauge"] and v["edge"] < 0.1 for v in st.values())
+    assert all(min(abs(st[k]["x"] - CLAMP), abs(st[k]["x"] - DOGBONE["L"] + CLAMP)) < 1 for k in cl)
     assert all(f["all_inside"] and ref[h]["UTS"] < lo and not s.inci(ref[h], 45, "fail_stretch") for h, f in fit.items())
-    assert all(not s.inci(fix[h][0], 0, "UTS") for h in HALVES) and s.inci(fix[4.0][45], 45, "UTS")
+    assert u0 >= lo and n_in(s.FIT) < 4
     L = [HEAD, "**Not pre-specified.** Written by `experiments/e2_onset_location.py` after the results above were known, to "
          "follow up one observation made while running them. Read it as a lead to be tested, not as a confirmed result. "
          "It changes no result above this heading. All numbers are from elastic runs (the surrogate, or the elastic state "
          "on the mesh of the full runs). No damage simulation was run.", "",
          "### E1. Where the first onset occurs", "",
-         "The stored full runs keep no element data. They are elastic up to their peak row (dissipated energy zero), so "
-         f"the elastic state at the next load step, where the run first detected onset, was recomputed on the same "
-         f"{e2.H_FULL} mm mesh. The surrogate rows are the state at its interpolated onset ({e2.H_EL} mm mesh). The gauge "
+         "The stored full runs keep no element data, so the elastic state at the load step after the peak row was "
+         f"recomputed on the same {e2.H_FULL} mm mesh. "
+         + " ".join(f"The {a}° full run " + ("dissipates nothing before its peak row." if fd[a] > pk[a] else
+                    "first dissipates energy in its peak row." if fd[a] == pk[a] else
+                    f"dissipates energy from P = {full[a][fd[a], 1]:.2f} MPa, before its peak of {full[a][pk[a], 1]:.2f} MPa, "
+                    "so its recomputed state shows where the elastic onset measure is largest at the peak load, not the "
+                    "first damage.") for a in A)
+         + f" The surrogate rows are the state at its interpolated onset ({e2.H_EL} mm mesh). The gauge "
          f"runs from x = {XJ[0]:g} to {XJ[1]:g} mm, where it joins the tapers; its centre is at {XC:g} mm and its edges "
-         "at y = ±3 mm. \"Mid-line\" is the median over the elements within 0.5 mm of the centre line and 12 mm of the "
-         "gauge centre. E is the larger fibre strain of the two families.", ""]
+         f"at y = ±3 mm. The clamps end at x = {CLAMP:g} and {DOGBONE['L'] - CLAMP:g} mm, inside the protocol's damage "
+         f"zone ({ZONE[0]:g} to {ZONE[1]:g} mm). \"Mid-line\" is the median over the elements within 0.5 mm of the centre "
+         "line and 12 mm of the gauge centre. E is the larger fibre strain of the two families.", ""]
     L += tab(["run", "angle", "onset by", "element x, y (mm)", "beyond the junction (mm)", "from the edge (mm)", "E there",
               "I1 − 3 there", "mid-line E", "mid-line I1 − 3", "element / mid-line"],
              [[{"full": "full-run mesh", "surr": "surrogate"}[m], f"{a}°", v["mode"], f"{v['x']:.1f}, {v['y']:+.2f}",
-               f"{v['junction']:.1f}, in the taper", f"{v['edge']:.2f}", f"{v['E']:.3f}", f"{v['I']:.3f}", f"{v['E_line']:.3f}",
+               f"{v['junction']:.1f}, {where[m, a]}", f"{v['edge']:.2f}", f"{v['E']:.3f}", f"{v['I']:.3f}", f"{v['E_line']:.3f}",
                f"{v['I_line']:.3f}", f"{ratio[m, a]:.2f}"] for (m, a), v in st.items()])
-    L += [f"- In all six cases the first onset is in an element on the specimen edge, in the taper, "
-          f"{min(v['junction'] for v in st.values()):.1f} to {max(v['junction'] for v in st.values()):.1f} mm beyond the "
+    L += [f"- In {len(nj)} of {len(st)} cases the first onset is in an element on the specimen edge, in the taper, "
+          f"{min(st[k]['junction'] for k in nj):.1f} to {max(st[k]['junction'] for k in nj):.1f} mm beyond the "
           f"gauge-taper junction. The junction at the other end reaches at least "
-          f"{100 * min(v['other']['crit'] / v['crit'] for v in st.values()):.1f}% of the same value.",
-          f"- The strain that governs onset is {ratio['full', 0]:.2f} times its mid-line value at 0°, "
-          f"{ratio['full', 45]:.2f} times at 45° and {ratio['full', 90]:.2f} times at 90° (full-run mesh; the surrogate "
-          f"gives {ratio['surr', 0]:.2f}, {ratio['surr', 45]:.2f} and {ratio['surr', 90]:.2f}).",
+          f"{100 * min(st[k]['other']['crit'] / st[k]['crit'] for k in nj):.1f}% of the same value."]
+    L += [f"- {'Full-run mesh' if m == 'full' else 'Surrogate'}, {a}°: the largest onset measure is on the specimen edge at the "
+          f"clamp edge (x = {st[m, a]['x']:.1f} mm), {st[m, a]['crit']:.2f} times the onset value; the largest value at the "
+          f"other end of the specimen is {st[m, a]['other']['crit']:.2f} (x = {st[m, a]['other']['x']:.1f} mm)." for m, a in cl]
+    L += [f"- The measure that governs onset at the element of the table is {ratio['full', 0]:.2f}, {ratio['full', 45]:.2f} "
+          f"and {ratio['full', 90]:.2f} times its mid-line value at 0°, 45° and 90° (full-run mesh); the surrogate "
+          f"gives {ratio['surr', 0]:.2f}, {ratio['surr', 45]:.2f} and {ratio['surr', 90]:.2f}.",
           f"- At the predicted 45° failure the mid-line fibre strain is {st['full', 45]['E_line']:.3f}, against "
           f"E0 = {s.E0:.3f}.", "",
           "Largest onset ratio over the width (the larger of E/E0 and (I1 − 3)/c0) at the first-onset load, by distance "
@@ -170,18 +202,24 @@ def report(curves, ex):
     head = ["onset allowed in"] + [f"{a}°: {q}" for a in A for q in ("UTS", "stretch", "modulus")]
     L += tab(head, [["damage zone, 18 to 97 mm (as calibrated)"] + [c for a in A for c in cells(cal[a], a)]]
              + [[name[h]] + [c for a in A for c in cells(fix[h][a], a)] for h in HALVES])
-    L += [f"With E0 and c0 unchanged the 45° UTS enters its interval for the two smallest regions, but the 0° UTS rises "
-          f"to {fix[12.0][0]['UTS']:.2f} MPa and leaves its own interval. The calibration would have changed: E0 = "
-          f"{s.E0:.3f} was fitted to the strain at the junction, and the gauge strain at the calibrated 0° failure is "
-          f"{st['surr', 0]['E_line']:.3f}.", "",
+    L += [f"With E0 and c0 unchanged the 45° UTS is " + ", ".join(
+          f"{fix[h][45]['UTS']:.2f} MPa" if np.isfinite(fix[h][45]["UTS"]) else "without onset up to stretch 1.75"
+          for h in HALVES) + " for the four regions, and the 0° UTS is "
+          f"{min(fix[h][0]['UTS'] for h in HALVES):.2f} to {max(fix[h][0]['UTS'] for h in HALVES):.2f} MPa (interval "
+          f"[{s.CI[0]['UTS'][0]:.2f}, {s.CI[0]['UTS'][1]:.2f}]). These are not a valid prediction: E0 and c0 were "
+          "fitted with onset allowed in the whole damage zone.", "",
           "**E0 and c0 refitted on 0° and 90° with the same onset region**, using the protocol's routine "
           "(`e2.fit_variant`: candidates F, M, FM and its selection rule). This refit exists only in this section. "
-          "The same routine on the unrestricted curves returns the stored calibration (asserted to 1%).", ""]
+          "The same routine on the unrestricted curves returns the stored model, c0 and objective (asserted to 1%; E0 is "
+          "not identified there).", ""]
     L += tab(["onset allowed in", "model", "E0", "c0", "calibration targets inside", "45°: UTS", "stretch", "modulus"],
-             [["damage zone, 18 to 97 mm (as calibrated)", s.CAL["selected"], f"{s.E0:.3f}", f"{s.C0:.3f}", "4 of 4"] + cells(cal[45], 45)]
-             + [[name[h], fit[h]["model"], f"{fit[h]['E0']:.3f}", f"{fit[h]['c0']:.3f}", "4 of 4"] + cells(ref[h], 45) for h in HALVES])
-    L += [f"Limiting onset to the whole gauge changes nothing ({ref[HALVES[0]]['UTS']:.2f} MPa): the concentration reaches "
-          "into the last millimetres of the gauge. The UTS rises only when those ends are left out as well.", ""]
+             [["damage zone, 18 to 97 mm (as calibrated)", s.CAL["selected"], f"{s.E0:.3f}", f"{s.C0:.3f}", f"{n_in(s.FIT)} of 4"]
+              + cells(cal[45], 45)]
+             + [[name[h], fit[h]["model"], f"{fit[h]['E0']:.3f}", f"{fit[h]['c0']:.3f}", f"{n_in(fit[h])} of 4"] + cells(ref[h], 45)
+                for h in HALVES])
+    L += [f"With onset kept in the whole gauge the refitted 45° UTS is {ref[HALVES[0]]['UTS']:.2f} MPa, and "
+          f"{ref[12.0]['UTS']:.2f} to {ref[4.0]['UTS']:.2f} MPa for the central regions, against {u0:.2f} MPa with onset "
+          "allowed in the whole damage zone.", ""]
     L += ["### E3. What the source says about where the specimens failed", "",
           "From `arXiv:1302.3022 (pdftotext -layout text)` (line numbers of that file):", "",
           "- \"A total of 56 samples were tested successfully.\" (171-172)",
@@ -202,23 +240,23 @@ def report(curves, ex):
           "figure). The protocol's wording \"matching the usual exclusion of grip failures\" (line 16) is therefore an "
           "assumption about the experiments, not something the source reports.", "",
           "### E4. Conclusion", "",
-          f"1. **The strain concentration at the gauge-taper junction is real and explains part of the 45° failure.** "
-          f"Every simulated specimen first reaches onset on its edge, within {max(v['junction'] for v in st.values()):.1f} mm "
-          f"beyond the gauge. The governing strain there is {ratio['full', 45]:.2f} times its mid-line value at 45°, against "
-          f"{ratio['full', 0]:.2f} at 0° and {ratio['full', 90]:.2f} at 90°. The calibration absorbed the 0° and 90° "
-          "factors into E0 and c0; the larger 45° factor then brings onset early.",
-          f"2. **It does not explain all of it.** With onset limited to a central part of the gauge and E0, c0 refitted "
-          f"the same way, the 45° UTS rises from {u0:.2f} to {ref[12.0]['UTS']:.2f} MPa (centre ±12 mm) and {ref[4.0]['UTS']:.2f} MPa "
-          f"(centre ±4 mm). That is {100 * (ref[12.0]['UTS'] - u0) / (lo - u0):.0f}% to "
-          f"{100 * (ref[4.0]['UTS'] - u0) / (lo - u0):.0f}% of the way to the lower bound of {lo:.2f} MPa, and the failure "
-          f"stretch stays at {ref[12.0]['fail_stretch']:.3f} to {ref[4.0]['fail_stretch']:.3f} against "
-          f"[{s.CI[45]['fail_stretch'][0]:.3f}, {s.CI[45]['fail_stretch'][1]:.3f}]. With E0 and c0 unchanged the UTS does "
-          f"enter the interval ({fix[8.0][45]['UTS']:.2f} and {fix[4.0][45]['UTS']:.2f} MPa for ±8 and ±4 mm), but the 0° "
-          f"UTS is then {fix[8.0][0]['UTS']:.2f} MPa, outside its own, so that comparison is not valid.",
+          f"1. **Where onset starts.** Next to the gauge, the governing measure is {ratio['full', 45]:.2f} times its mid-line "
+          f"value at 45°, against {ratio['full', 0]:.2f} at 0° and {ratio['surr', 90]:.2f} at 90° (surrogate). "
+          + ("On the full-run mesh at " + " and ".join(f"{a}°" for m, a in cl if m == "full") + " the largest value is at "
+             "the clamp edge, which lies inside the protocol's damage zone with the 68 mm free length. " if cl else "")
+          + "No first onset lies in the gauge section.",
+          f"2. **Onset kept in the gauge.** With onset limited to the gauge or a central part of it and E0, c0 refitted "
+          f"the same way, all four calibration targets are inside their intervals (objective {fit[12.0]['obj']:.2f}), "
+          f"and the 45° UTS is {min(ref[h]['UTS'] for h in HALVES):.2f} to {max(ref[h]['UTS'] for h in HALVES):.2f} MPa, "
+          f"below {lo:.2f} MPa; the failure stretch is {min(ref[h]['fail_stretch'] for h in HALVES):.3f} to "
+          f"{max(ref[h]['fail_stretch'] for h in HALVES):.3f}, outside [{s.CI[45]['fail_stretch'][0]:.3f}, "
+          f"{s.CI[45]['fail_stretch'][1]:.3f}]. With onset allowed in the whole damage zone, {n_in(s.FIT)} of the 4 "
+          f"calibration targets are inside and the 45° UTS is {u0:.2f} MPa, inside its interval. In these runs the 45° UTS "
+          "reaches its interval only when onset outside the gauge section is allowed.",
           "3. **Still untested:** full damage simulations with onset limited to the gauge; the misalignment sweep of "
           "section 1 with onset limited to the gauge (its values include the junction effect); how far the concentration "
           "depends on the taper shape, which `sim/mesh.py` digitised from a figure and replaced by a cosine, and on the "
-          f"edge elements (the {e2.H_FULL} and {e2.H_EL} mm meshes agree); and where the real specimens failed, which the "
+          "edge elements; and where the real specimens failed, which the "
           "source does not report.", ""]
     return "\n".join(L)
 

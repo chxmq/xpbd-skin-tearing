@@ -6,7 +6,8 @@ from .damage import Damage
 from .mesh import DOGBONE
 
 
-def run_tensile(X, T, langer_angle, pmat, pdmg=None, grips="clamped", clamp_len=15.0,
+# default clamps leave 68 mm free: "The length of the unclamped specimen was 68 mm" (Ni Annaidh 2012b, Sec. 2.5)
+def run_tensile(X, T, langer_angle, pmat, pdmg=None, grips="clamped", clamp_len=(DOGBONE["L"] - 68.0) / 2,
                 gauge=(DOGBONE["grip"] + DOGBONE["taper"], DOGBONE["grip"] + DOGBONE["taper"] + DOGBONE["gauge"]),
                 w0=DOGBONE["w_gauge"], d_lam=0.0025, lam_max=1.8, stop_drop=0.5, max_stag=40, verbose=False, p_stop=np.inf,
                 damage_zone=(DOGBONE["grip"], DOGBONE["L"] - DOGBONE["grip"]), e0_scale=None):

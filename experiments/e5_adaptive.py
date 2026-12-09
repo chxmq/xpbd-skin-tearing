@@ -169,10 +169,10 @@ if __name__ == "__main__":
             jobs = [("uniform0.3", 0.3, None, None, sd) for sd in (1, 2)] + \
                    [(t, hb, ht, rr, sd) for sd in (3, 4) for (t, hb, ht, rr) in
                     [("uniform0.4", 0.4, None, None), ("adapt_r0.9", 1.2, H_TARGET, 0.9)]]
-        if os.environ.get("E5_SEEDS") == "all":   # the full set: n = 5 for the headline pair, n = 3 for the other uniform sizes and r_ref 0.6-0.8
+        if os.environ.get("E5_SEEDS") == "all":   # the full set: n = 10 for the headline pair, n = 3 for the other uniform sizes and r_ref 0.6-0.8
             jobs = [(f"uniform{h:g}", h, None, None, sd) for h in (1.2, 0.8, 0.55) for sd in range(3)] + \
-                   [("uniform0.4", 0.4, None, None, sd) for sd in range(5)] + [("uniform0.3", 0.3, None, None, sd) for sd in range(3)] + \
-                   [(f"adapt_r{r:g}", 1.2, H_TARGET, r, sd) for r in (0.6, 0.7, 0.8) for sd in range(3)] + [("adapt_r0.9", 1.2, H_TARGET, 0.9, sd) for sd in range(5)]
+                   [("uniform0.4", 0.4, None, None, sd) for sd in range(10)] + [("uniform0.3", 0.3, None, None, sd) for sd in range(3)] + \
+                   [(f"adapt_r{r:g}", 1.2, H_TARGET, r, sd) for r in (0.6, 0.7, 0.8) for sd in range(3)] + [("adapt_r0.9", 1.2, H_TARGET, 0.9, sd) for sd in range(10)]
             jobs = [j for j in jobs if not (OUT / (f"e5_{j[0]}.json" if j[4] == 0 else f"e5_{j[0]}_s{j[4]}.json")).exists()]
             jobs.sort(key=lambda j: j[1] if j[2] is None else 9)   # longest (finest uniform) first
         with Pool(int(os.environ.get("E5_PROCS", "5"))) as p:

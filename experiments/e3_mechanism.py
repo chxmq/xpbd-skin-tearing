@@ -181,6 +181,21 @@ def e4():
     return dict(runs=runs, by_angle=by(runs, "angle", "D_per_len_over_G"))
 
 
+def tost(a, b, rel=0.05):
+    """welch(a, b) plus equivalence within +-rel * mean(b): two one-sided Welch t-tests at 5% and the 90% CI."""
+    w = welch(a, b)
+    if w is None:
+        return None
+    d, dof, mb = w["diff"], w["dof"], np.mean(b)
+    se, m = (w["ci95"][1] - d) / T975(dof), rel * mb
+    hw = float(tdist.ppf(0.95, dof)) * se
+    p_low, p_high = float(tdist.sf((d + m) / se, dof)), float(tdist.cdf((d - m) / se, dof))
+    eq = max(p_low, p_high) < 0.05
+    assert eq == (-m < d - hw and d + hw < m)   # TOST at 5% <=> 90% CI inside the margin
+    return dict(w, margin=m, margin_pct=100 * rel, ci90=[d - hw, d + hw], ci90_pct=[100 * (d - hw) / mb, 100 * (d + hw) / mb],
+                p_low=p_low, p_high=p_high, p_tost=max(p_low, p_high), equivalent=eq)
+
+
 def e5():
     runs = []
     for p in sorted(RES.glob("e5_*.json")):
@@ -188,8 +203,10 @@ def e5():
         if r and "rows" in r and r["rows"]:
             R = r["rows"]; i = int(np.argmax([q["F"] for q in R])); span = R[-1]["ytip"] - E5.TIP_Y
             runs.append(dict(run=p.stem, tag=r["tag"], seed=r.get("seed", 0), peak=R[i]["F"], m_final=R[-1]["m"], wall=r["wall"],
-                             t_peak=R[i]["t"], D_per_len_over_G=R[-1]["D"] / span / E5.G if span > 0 else None))
-    pk = lambda tag: [r["peak"] for r in runs if r["tag"] == tag]
+                             t_peak=R[i]["t"], D_per_len_over_G=R[-1]["D"] / span / E5.G if span > 0 else None,
+                             Dpost_per_len_over_G=(R[-1]["D"] - R[i]["D"]) / span / E5.G if span > 0 else None,
+                             m_peak=R[i]["m"], cpu=r.get("cpu")))
+    pk = lambda tag, k="peak": [r[k] for r in runs if r["tag"] == tag and r[k] is not None]
     mesh = []
     for seed in sorted({r["seed"] for r in runs if r["tag"] == "uniform0.4"}):
         X, T = sent(E5.L, E5.W, E5.A0, h=0.4, band=E5.L, seed=seed, tip_radius=E5.RTIP)  # as e5_adaptive.run
@@ -197,7 +214,11 @@ def e5():
         mesh.append(dict(seed=seed, m=len(T), longest_edge_median=np.median(Lm), longest_edge_max=Lm.max(),
                          share_above_h_target=(Lm > E5.H_TARGET).mean()))
     return dict(runs=runs, peak_by_tag=by(runs, "tag", "peak"), D_by_tag=by(runs, "tag", "D_per_len_over_G"),
-                adapt09_minus_uniform04=welch(pk("adapt_r0.9"), pk("uniform0.4")), uniform04_mesh=mesh)
+                Dpost_by_tag=by(runs, "tag", "Dpost_per_len_over_G"),
+                adapt09_minus_uniform04=welch(pk("adapt_r0.9"), pk("uniform0.4")), uniform04_mesh=mesh,
+                adapt09_minus_uniform04_tost=tost(pk("adapt_r0.9"), pk("uniform0.4")),
+                adapt09_minus_uniform04_D=welch(pk("adapt_r0.9", "D_per_len_over_G"), pk("uniform0.4", "D_per_len_over_G")),
+                adapt09_minus_uniform04_Dpost=welch(pk("adapt_r0.9", "Dpost_per_len_over_G"), pk("uniform0.4", "Dpost_per_len_over_G")))
 
 
 # ---------------------------------------------------------------- output
@@ -263,11 +284,18 @@ def main():
     L += table("E2: onsets and oversized onsets", out["e2"], ["run", "G", "onsets", "oversized", "h_crit", "gauge_width_median", "gauge_share_above_h_crit"])
     L += table("E4: damage dissipation per projected crack length / G, by angle", out["e4"]["by_angle"], ["angle"] + cell_cols)
     L += table("E4 per run", out["e4"]["runs"], ["run", "angle", "seed", "D_per_len_over_G"])
-    L += table("E5 per run", out["e5"]["runs"], ["run", "peak", "m_final", "wall", "t_peak", "D_per_len_over_G"])
+    L += table("E5 per run", out["e5"]["runs"], ["run", "peak", "m_peak", "m_final", "wall", "cpu", "t_peak", "D_per_len_over_G", "Dpost_per_len_over_G"])
     L += table("E5: peak force by configuration (N/mm)", out["e5"]["peak_by_tag"], ["tag"] + cell_cols)
     L += table("E5: damage dissipation per projected crack length / G", out["e5"]["D_by_tag"], ["tag"] + cell_cols)
+    L += table("E5: post-peak damage dissipation per projected crack length / G", out["e5"]["Dpost_by_tag"], ["tag"] + cell_cols)
     w = out["e5"]["adapt09_minus_uniform04"]
     L += table("E5: adaptive r_ref 0.9 minus uniform 0.4, peak force, Welch 95% CI", [w] if w else [], ["n", "diff", "ci95", "diff_pct", "ci95_pct", "dof"])
+    w = out["e5"]["adapt09_minus_uniform04_tost"]
+    L += table("E5: same difference, equivalence within +-5% of the uniform mean (two one-sided Welch t-tests, 90% CI)", [w] if w else [],
+               ["n", "margin", "ci90", "ci90_pct", "p_low", "p_high", "p_tost", "equivalent"])
+    for k, lab in (("D", "damage dissipation per projected crack length / G"), ("Dpost", "post-peak damage dissipation per projected crack length / G")):
+        w = out["e5"][f"adapt09_minus_uniform04_{k}"]
+        L += table(f"E5: adaptive r_ref 0.9 minus uniform 0.4, {lab}, Welch 95% CI", [w] if w else [], ["n", "diff", "ci95", "diff_pct", "ci95_pct", "dof"])
     L += table("E5: uniform 0.4 mm mesh, longest material edge (target 0.4 mm)", out["e5"]["uniform04_mesh"],
                ["seed", "m", "longest_edge_median", "longest_edge_max", "share_above_h_target"])
     (RES / "e3_mechanism.md").write_text("\n".join(L) + "\n")

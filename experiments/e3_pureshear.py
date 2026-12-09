@@ -7,7 +7,8 @@ with W0(lambda_c) h0 = G_input. The toughness actually realised by a fracture mo
 G_meas = W0(lambda_run) * h0, read from the stretch at which the crack runs: no reliance on the
 damage-energy bookkeeping. Mesh objectivity = lambda_run independent of h.
 Variants: cb (ours), local (Es frozen at h_ref), naive (erode at onset), levine (erode when fibre
-energy reaches G/(2h): energy-scaled brittle threshold, spring-mass-fracture style).
+energy reaches G/(2h): energy-scaled brittle threshold, spring-mass-fracture style); cbr1 = cb with R1 (per-family
+budget erosion, sim/damage.py).
 Usage: python experiments/e3_pureshear.py run [variant ...] [h ...] | report
 Env: E3_STAG_CAP (staggered-loop cap, default 80; other values write results/cap_study/*_cap<N>.json),
 E3_SEED0=1 (seed 0 only), E3_G, E3_PROCS, E3_HOLD, E3_BETA. Each run JSON stores its wall and CPU time (s).
@@ -66,7 +67,8 @@ def run(job):
     e0s = None
     pd = DamageParams(E0=E0, c0=C0, Gf=G, instant=variant in ("naive", "levine"),
                       dd_max=0.1 if variant.endswith("dd") else 1.0,  # "cbdd": damage-rate cap
-                      band=BETA if variant.endswith("b") else 1.0)     # "cbb"/"localb": band factor
+                      band=BETA if variant.endswith("b") else 1.0,     # "cbb"/"localb": band factor
+                      budget=variant.endswith("r1"))                   # "cbr1": R1 per-family budget erosion
     if variant == "levine":
         hs = np.sqrt(2 * qs.area)
         e_cr = np.array([brentq(lambda e: psi_f_of_E(e, GOH_SKIN) - 0.5 * G / hh, 1e-6, 20.0) for hh in hs])
@@ -114,7 +116,10 @@ def run(job):
             break
     out = dict(variant=variant, h=h, seed=seed, G=G, m=m, lam_c=lc, rows=rows, band=pd.band,
                oversized=int(dmg.oversized.sum()), dead_xy=c[~dmg.alive].tolist(), stag_cap=STAG_CAP,
-               wall=time.perf_counter() - t_wall, cpu=time.process_time() - t_cpu)
+               wall=time.perf_counter() - t_wall, cpu=time.process_time() - t_cpu,
+               area_dead=qs.area[~dmg.alive].tolist(), Df_dead=dmg.D_f[~dmg.alive].tolist(),
+               g_dead=(dmg.Y0 + dmg.s_on * dmg.Es)[~dmg.alive].tolist(),
+               off_alive_xy=c[dmg.alive & dmg.off_f.any(1)].tolist())
     OUT.mkdir(parents=True, exist_ok=True)
     json.dump(out, open(OUT / f"e3_ps_{variant}_h{h:g}_s{seed}_G{G:g}{TAG}.json", "w"))
     return f"{variant} h={h} s={seed} G={G}: m={m} steps={len(rows)}"

@@ -1,7 +1,7 @@
 """Numba port of sim/damage.Damage (same state, same update semantics) plus an XPBD-coupled stepper.
 
-`DamageNB.update(F, area)` reproduces `Damage.update` (tests/test_damage_nb.py checks d, alive,
-dissipated and eroded to 1e-10). `step_coupled` runs XPBD substeps with a damage update after each
+`DamageNB.update(F, area, dt)` reproduces `Damage.update` (tests/test_damage_nb.py checks d, alive,
+dissipated and eroded to 1e-10), including the R1 (budget) and R2 (tau_c) options. `step_coupled` runs XPBD substeps with a damage update after each
 one, all inside numba: damage is frozen during every Gauss-Seidel sweep and advanced from the
 end-of-substep positions (staggered).
 """
@@ -23,12 +23,15 @@ def _s(E, mu, k1, k2):  # s_of_E (capped exp)
 
 
 @njit(cache=True)
-def _update(F, area, X, T, A, zone, e0s, mu, k1, k2, kap, E0, c0, Gf, eps_er, es_min, regularise,
-            es_local, instant, dd_max, band, h_ref, d_f, on_f, mode, E_on, s_on, Y0, Es, chi, h, oversized, alive,
-            acc):
-    """One Damage.update. acc = [dissipated, eroded] is accumulated in place. Returns #eroded."""
+def _update(F, area, dt, X, T, A, zone, e0s, mu, k1, k2, kap, E0, c0, Gf, eps_er, es_min, regularise,
+            es_local, instant, dd_max, band, budget, eps_b, tau_c, h_ref, d_f, on_f, mode, E_on, s_on, Y0, Es, chi, h,
+            oversized, alive, D_f, off_f, acc):
+    """One Damage.update (dt: time since the last update, used by R2 only). acc = [dissipated, eroded] is
+    accumulated in place. Returns #eroded."""
     m = T.shape[0]
     n_er = 0
+    cap = dd_max if tau_c <= 0.0 else min(dd_max, dt / tau_c)
+    r1 = budget and not instant
     E = np.empty(2)
     psi_f = np.empty(2)
     for e in range(m):
@@ -99,16 +102,28 @@ def _update(F, area, X, T, A, zone, e0s, mu, k1, k2, kap, E0, c0, Gf, eps_er, es
                 else:
                     keep = s_on[e, i] / _s(chi[e, i], mu, k1, k2) * np.exp(-(chi[e, i] - E_on[e, i]) / Es[e, i])
                     d = 1.0 - min(max(keep, 0.0), 1.0)
-                d = min(d, d_f[e, i] + dd_max)
+                d = min(d, d_f[e, i] + cap)
                 if d > d_f[e, i]:
                     if live:
                         acc[0] += area[e] * psi_f[i] * (d - d_f[e, i])
+                        D_f[e, i] += psi_f[i] * (d - d_f[e, i])
                     d_f[e, i] = d
                 if h_ref > 0.0 and (new0 if i == 0 else new1):
                     # 'local' baseline as in e3_pureshear.py: Es re-set from h_ref after the onset update
                     Es[e, i] = max((0.5 * Gf / (band * h_ref) - Y0[e, i]) / s_on[e, i], es_min)
+                if r1 and live and not off_f[e, i] and D_f[e, i] >= (1.0 - eps_b) * (Y0[e, i] + s_on[e, i] * Es[e, i]):
+                    acc[1] += area[e] * (1.0 - d_f[e, i]) * psi_f[i]  # R1: budget spent, family removed
+                    d_f[e, i] = 1.0
+                    off_f[e, i] = True
             psi += (1.0 - d_f[e, i]) * psi_f[i]
-        if live and damaged and psi0 > 1e-12 and (psi < eps_er * psi0 or instant):
+        if r1:  # element removed once no family can dissipate or carry load (see sim/damage.py)
+            er = live and damaged
+            for i in range(2):
+                if not (off_f[e, i] or (not on_f[e, i] and E[i] <= 0.0)):
+                    er = False
+        else:
+            er = live and damaged and psi0 > 1e-12 and (psi < eps_er * psi0 or instant)
+        if er:
             acc[1] += area[e] * psi
             alive[e] = False
             n_er += 1
@@ -150,6 +165,8 @@ class DamageNB:
         self.chi = np.zeros((m, 2))
         self.oversized = np.zeros((m, 2), bool)
         self.alive = np.ones(m, bool)
+        self.D_f = np.zeros((m, 2))
+        self.off_f = np.zeros((m, 2), bool)
         self.acc = np.zeros(2)  # [dissipated, eroded], N*mm per unit thickness
 
     dissipated = property(lambda self: float(self.acc[0]))
@@ -164,18 +181,21 @@ class DamageNB:
         pd, pm = self.pd, self.pmat
         return (self.X, self.T, self.A, self.zone, self.e0_scale, pm["mu"], pm["k1"], pm["k2"],
                 pm["kappa"], pd.E0, pd.c0, pd.Gf, pd.eps_er, pd.es_min, pd.regularise, pd.es_local,
-                pd.instant, pd.dd_max, pd.band, float(self.h_ref), self.d_f, self.on_f, self.mode, self.E_on, self.s_on,
-                self.Y0, self.Es, self.chi, self.h, self.oversized, self.alive, self.acc)
+                pd.instant, pd.dd_max, pd.band, pd.budget, pd.eps_b, pd.tau_c, float(self.h_ref), self.d_f, self.on_f,
+                self.mode, self.E_on, self.s_on, self.Y0, self.Es, self.chi, self.h, self.oversized, self.alive,
+                self.D_f, self.off_f, self.acc)
 
-    def update(self, F, area):
-        """Advance damage from end-of-substep F (m,2,2). Returns #newly eroded elements."""
-        return _update(np.ascontiguousarray(F, float), np.ascontiguousarray(area, float), *self._args())
+    def update(self, F, area, dt=0.0):
+        """Advance damage from end-of-substep F (m,2,2); dt (s) only for R2. Returns #newly eroded elements."""
+        assert self.pd.tau_c <= 0 or dt > 0, "R2 needs the time step"
+        return _update(np.ascontiguousarray(F, float), np.ascontiguousarray(area, float), float(dt), *self._args())
 
 
 @njit(cache=True)
 def _coupled(n, x, v, w, Dm_inv, area, dt, x_end, fixed, order, first,
              X, T, A, zone, e0s, mu, k1, k2, kap, E0, c0, Gf, eps_er, es_min, regularise, es_local,
-             instant, dd_max, band, h_ref, d_f, on_f, mode, E_on, s_on, Y0, Es, chi, h, oversized, alive, acc):
+             instant, dd_max, band, budget, eps_b, tau_c, h_ref, d_f, on_f, mode, E_on, s_on, Y0, Es, chi, h, oversized,
+             alive, D_f, off_f, acc):
     m = T.shape[0]
     s_m, s_f = np.empty(m), np.empty((m, 2))
     F = np.empty((m, 2, 2))
@@ -193,9 +213,9 @@ def _coupled(n, x, v, w, Dm_inv, area, dt, x_end, fixed, order, first,
         n_inv += xpbd._substeps(x, v, w, T, Dm_inv, area, A, s_m, s_f, alive, mu, k1, k2, kap, dt, 1,
                                 tgt, fixed, order, first + it, 0.0, 1.0, 1, lam)
         _element_F(x, T, Dm_inv, F)
-        n_er += _update(F, area, X, T, A, zone, e0s, mu, k1, k2, kap, E0, c0, Gf, eps_er, es_min,
-                        regularise, es_local, instant, dd_max, band, h_ref, d_f, on_f, mode, E_on, s_on, Y0, Es,
-                        chi, h, oversized, alive, acc)
+        n_er += _update(F, area, dt, X, T, A, zone, e0s, mu, k1, k2, kap, E0, c0, Gf, eps_er, es_min,
+                        regularise, es_local, instant, dd_max, band, budget, eps_b, tau_c, h_ref, d_f, on_f, mode,
+                        E_on, s_on, Y0, Es, chi, h, oversized, alive, D_f, off_f, acc)
     return n_inv, n_er
 
 

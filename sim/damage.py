@@ -13,6 +13,18 @@ and the crack-band rule h*g = G_i gives Es = (G_i/h - Y0)/s0(E_on). Snap-back if
 G is split equally between the two families (a crack crossing both dissipates G). h = projected element
 width along the crack normal, taken as the max principal stretch direction at onset (material frame).
 The matrix term is never damaged; it is removed by erosion (psi < eps_er * psi_0), and booked as eroded.
+
+Options (default off; with them off every result is bit-for-bit the original model):
+R1 (budget=True), per-family erosion with an energy budget. D_i = int psi_f,i dd_i is tracked per family (per unit
+volume, like g_i). Family i is removed (d_i := 1, constraint gone) once (g_i - D_i) < eps_b g_i, g_i = Y0_i + s0_i Es_i
+(Eq. g: Es as set at onset, floored for oversized elements); its stored (1 - d_i) psi_f,i is booked as eroded. This
+replaces the eps_er test: the element (the undamaged matrix) is removed, its stored energy booked as eroded, once every
+started family is removed and every never-started family is slack (E_i <= 0). The matrix carries no fracture energy
+(G is split over the families), so it is kept only while a family can still dissipate or carry load. A started family
+that is slack keeps the element (its residual budget can still be spent on reloading); a never-started taut family
+keeps it too (intact fibres bridge the crack). Inverted elements (J <= 0) are never updated, as before.
+R2 (tau_c > 0), bounded damage rate (delay-damage type): d may grow by at most dt / tau_c per update, dt the physical
+time since the last update (XPBD substep). Combined with dd_max by the smaller of the two caps.
 """
 from dataclasses import dataclass
 import numpy as np
@@ -36,6 +48,9 @@ class DamageParams:
     instant: bool = False   # True -> element erodes at onset (naive threshold baseline)
     dd_max: float = 1.0     # max damage increment per update (1 = off); <1 lets the strain field re-equilibrate
     band: float = 1.0       # crack-band thickness factor beta: eroded bands on P1 triangles are ~beta projected widths thick
+    budget: bool = False    # R1: per-family removal when the dissipation budget g_i is spent (replaces eps_er erosion)
+    eps_b: float = 0.01     # R1: a family is removed when its residual budget (g_i - D_i) < eps_b * g_i
+    tau_c: float = 0.0      # R2: damage-rate time scale (s); d grows by at most dt / tau_c per update; 0 = off
 
 
 def psi_f_of_E(E, p):
@@ -66,6 +81,8 @@ class Damage:
         self.chi = np.zeros((m, 2)); self.h = np.full((m, 2), np.nan)
         self.oversized = np.zeros((m, 2), bool)
         self.alive = np.ones(m, bool)
+        self.D_f = np.zeros((m, 2))            # dissipated energy per unit volume, per family (R1 budget)
+        self.off_f = np.zeros((m, 2), bool)    # family removed because its budget was spent (R1)
         self.dissipated = 0.0   # N*mm per unit thickness
         self.eroded = 0.0       # stored energy deleted with eroded elements
 
@@ -87,8 +104,9 @@ class Damage:
         s_f = (1.0 - self.d_f) * self.alive[:, None]
         return s_m, s_f, self.alive
 
-    def update(self, F, area):
-        """Advance damage from end-of-substep deformation gradients F (m,2,2). Returns #newly eroded."""
+    def update(self, F, area, dt=0.0):
+        """Advance damage from end-of-substep deformation gradients F (m,2,2); dt (s) is the time since the last
+        update, used only by R2 (tau_c > 0). Returns #newly eroded."""
         pd, pm = self.pd, self.pmat
         psi_m, psi_f, _, _, J, E = energy_parts(F, self.A, pm)
         C = np.einsum("mki,mkj->mij", F, F)
@@ -131,14 +149,31 @@ class Damage:
         d = np.where(self.on_f, 1.0 - np.clip(keep, 0.0, 1.0), 0.0)
         if pd.instant:
             d = np.where(self.on_f, 1.0, 0.0)
-        self.d_f = np.maximum(np.minimum(d, d_old + pd.dd_max), d_old)
+        if pd.tau_c > 0:
+            assert dt > 0, "R2 needs the time step"
+            cap = min(pd.dd_max, dt / pd.tau_c)
+        else:
+            cap = pd.dd_max
+        self.d_f = np.maximum(np.minimum(d, d_old + cap), d_old)
         dd = self.d_f - d_old
         self.dissipated += float((area[:, None] * live[:, None] * psi_f * dd).sum())
+        self.D_f += live[:, None] * psi_f * dd
 
         psi0 = psi_m + psi_f.sum(1)
-        psi = psi_m + ((1 - self.d_f) * psi_f).sum(1)
         damaged = self.on_f.any(1)
-        er = live & damaged & (psi0 > 1e-12) & ((psi < pd.eps_er * psi0) | (pd.instant & damaged))
+        r1 = pd.budget and not pd.instant  # instant variants erode at onset; they have no softening budget
+        if r1:
+            with np.errstate(invalid="ignore"):  # g is nan before onset
+                spent = self.on_f & ~self.off_f & live[:, None] & \
+                    (self.D_f >= (1.0 - pd.eps_b) * (self.Y0 + self.s_on * self.Es))
+            self.eroded += float((area[:, None] * spent * (1.0 - self.d_f) * psi_f).sum())
+            self.d_f[spent] = 1.0
+            self.off_f |= spent
+        psi = psi_m + ((1 - self.d_f) * psi_f).sum(1)
+        if r1:
+            er = live & damaged & (self.off_f | (~self.on_f & (E <= 0.0))).all(1)
+        else:
+            er = live & damaged & (psi0 > 1e-12) & ((psi < pd.eps_er * psi0) | (pd.instant & damaged))
         self.eroded += float((area[er] * psi[er]).sum())
         self.alive &= ~er
         return int(er.sum())

@@ -15,7 +15,12 @@ CASES = {"cb": dict(), "cb_brittle": dict(Gf=0.2), "oversized": dict(Gf=0.05), "
          "naive": dict(instant=True), "fixed_Es": dict(regularise=False, es_local=0.05),
          "fibre_only": dict(c0=np.inf), "levine": dict(instant=True, c0=np.inf),
          "dd_capped": dict(dd_max=0.1), "naive_capped": dict(instant=True, dd_max=0.3),
-         "band": dict(band=1.51), "local_band": dict(band=1.51)}
+         "band": dict(band=1.51), "local_band": dict(band=1.51),
+         # R1 (budget), R2 (tau_c; dt = 1e-6 per update -> cap 0.05) and both; R1 is ignored by instant variants
+         "r1": dict(budget=True), "r1_brittle": dict(Gf=0.2, budget=True), "r1_oversized": dict(Gf=0.05, budget=True),
+         "r1_eps": dict(budget=True, eps_b=0.1), "r2": dict(tau_c=2e-5), "r1r2": dict(budget=True, tau_c=2e-5),
+         "r1_naive": dict(instant=True, budget=True)}
+DT = 1e-6
 
 
 @pytest.mark.parametrize("name", list(CASES))
@@ -30,28 +35,32 @@ def test_update_matches_numpy_reference(name):
     for k in range(60):  # noisy, mostly increasing stretch, element by element
         F = F + rng.normal(0, 0.01, (m, 2, 2)) + np.diag([0.012, -0.004])
         on0 = ref.on_f.copy()
-        n_ref = ref.update(F, AREA)
+        n_ref = ref.update(F, AREA, DT)
         if name.startswith("local"):  # e3_pureshear.py 'local': freeze the band width at h_ref after onset
             ii = np.nonzero(ref.on_f & ~on0)
             ref.Es[ii] = np.maximum((0.5 * pd.Gf / (pd.band * 0.4) - ref.Y0[ii]) / ref.s_on[ii], pd.es_min)
-        assert nb.update(F, AREA) == n_ref
+        assert nb.update(F, AREA, DT) == n_ref
         assert np.array_equal(nb.alive, ref.alive) and np.array_equal(nb.on_f, ref.on_f)
         assert np.array_equal(nb.mode, ref.mode) and np.array_equal(nb.oversized, ref.oversized)
+        assert np.array_equal(nb.off_f, ref.off_f)
         assert np.allclose(nb.d_f, ref.d_f, rtol=0, atol=1e-10)
-        for a in ("E_on", "Es", "h", "chi"):
+        for a in ("E_on", "Es", "h", "chi", "D_f"):
             assert np.allclose(getattr(nb, a), getattr(ref, a), rtol=1e-10, atol=1e-12, equal_nan=True), a
         assert np.isclose(nb.dissipated, ref.dissipated, rtol=1e-10, atol=1e-12)
         assert np.isclose(nb.eroded, ref.eroded, rtol=1e-10, atol=1e-12)
     for a, b in zip(nb.factors(), ref.factors()):
         assert np.allclose(a, b, atol=1e-10)
     assert ref.on_f.any() and (~ref.alive).any() and ref.dissipated > 0  # the sequence exercised it
+    if ref.pd.budget and not ref.pd.instant:
+        assert ref.off_f.any()  # some budget was spent
 
 
-def test_coupled_step_equals_python_loop():
+@pytest.mark.parametrize("kw", [{}, dict(budget=True, tau_c=1e-6)])
+def test_coupled_step_equals_python_loop(kw):
     left, right = np.flatnonzero(X[:, 0] < 1e-9), np.flatnonzero(X[:, 0] > 4.0 - 1e-9)
     fixed = np.zeros(len(X), bool)
     fixed[left] = fixed[right] = True
-    pd = DamageParams(E0=0.05, c0=0.25, Gf=0.2)
+    pd = DamageParams(E0=0.05, c0=0.25, Gf=0.2, **kw)
     sts = [make_state(X, T, A, 1.1e-9, fixed) for _ in range(2)]
     dms = [DamageNB(X, T, A, P, pd) for _ in range(2)]
     for j in range(1, 41):
@@ -62,7 +71,8 @@ def test_coupled_step_equals_python_loop():
             t2 = sts[1].x.copy()
             t2[right, 0] = sts[1].x[right, 0] + (tg[right, 0] - sts[1].x[right, 0]) / (40 - i)
             step(sts[1], P, *dms[1].factors(), 1e-7, 1, t2)
-            dms[1].update(element_F(sts[1]), sts[1].area)
+            dms[1].update(element_F(sts[1]), sts[1].area, 1e-7)
     assert np.allclose(sts[0].x, sts[1].x, atol=1e-9)
     assert np.array_equal(dms[0].alive, dms[1].alive) and dms[0].on_f.any()
     assert np.isclose(dms[0].dissipated, dms[1].dissipated, rtol=1e-8)
+    assert np.isclose(dms[0].eroded, dms[1].eroded, rtol=1e-8) and np.array_equal(dms[0].off_f, dms[1].off_f)

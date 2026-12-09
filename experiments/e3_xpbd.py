@@ -40,9 +40,10 @@ SEG = 100            # substeps per call: grip target update, W_ext integration 
 TIP_X = (12.0, 20.0, 28.0)
 HS = [0.6, 0.4, 0.28, 0.2, 0.14]
 WORKERS = int(os.environ.get("E3X_PROCS", "6"))  # shared machine: <= 6 processes
+OUT = RES            # where run() writes (experiments/e3_remedies.py points it at its own folder)
 
 
-def setup(variant, h, seed, G):
+def setup(variant, h, seed, G, pd_kw=None):
     X, T = trouser(PS.L, PS.H0, PS.A0, h=h, band=1.5, seed=seed)
     m = len(T)
     A = fibre_dirs(PS.LANGER, GOH_SKIN["gamma"], m)
@@ -50,7 +51,7 @@ def setup(variant, h, seed, G):
     st = xpbd.make_state(X, T, A, RHO, top | bot)
     c = X[T].mean(1)
     zone = (c[:, 0] > PS.A0 - 1.0) & (c[:, 0] < PS.L - 2.0) & (np.abs(c[:, 1]) < PS.BAND)
-    pd = DamageParams(E0=PS.E0, c0=PS.C0, Gf=G, instant=variant in ("naive", "levine"))
+    pd = DamageParams(E0=PS.E0, c0=PS.C0, Gf=G, instant=variant in ("naive", "levine"), **(pd_kw or {}))
     e0s = None
     if variant == "levine":
         e_cr = np.array([brentq(lambda e: psi_f_of_E(e, GOH_SKIN) - 0.5 * G / hh, 1e-6, 20.0)
@@ -64,12 +65,13 @@ def setup(variant, h, seed, G):
 DAMP_EVERY = 10      # substeps between applications of the optional velocity damping
 
 
-def run(job, T_load=T_LOAD, tag="", c_damp=0.0, dt_h=DT_H, lam_end=LAM_END):
+def run(job, T_load=T_LOAD, tag="", c_damp=0.0, dt_h=DT_H, lam_end=LAM_END, pd_kw=None):
     """c_damp (1/s): mass-proportional viscous damping, v *= exp(-c_damp * dt) applied every DAMP_EVERY
-    substeps (0 = none, the verified scheme). dt_h overrides DT_H (dt_sub = dt_h * h)."""
+    substeps (0 = none, the verified scheme). dt_h overrides DT_H (dt_sub = dt_h * h). pd_kw: extra DamageParams
+    (R1 budget, R2 tau_c; see experiments/e3_remedies.py)."""
     variant, h, seed, G = job
     t0 = time.time()
-    st, dmg, top, bot, c = setup(variant, h, seed, G)
+    st, dmg, top, bot, c = setup(variant, h, seed, G, pd_kw)
     dt = dt_h * h
     n_tot = int(round(T_load / dt))
     lam_of = lambda k: 1 + (lam_end - 1) * 0.5 * (1 - np.cos(np.pi * min(k, n_tot) / n_tot))
@@ -105,8 +107,12 @@ def run(job, T_load=T_LOAD, tag="", c_damp=0.0, dt_h=DT_H, lam_end=LAM_END):
                oversized=int(dmg.oversized.sum()), dt=dt, T_load=T_load, substeps=st.substeps,
                inverted=st.n_inverted, cpu=time.process_time() - cpu, c_damp=c_damp, dt_h=dt_h,
                dead_xy=c[~dmg.alive].tolist(), d_dead=dmg.d_f[~dmg.alive].tolist(),
-               damaged_alive_xy=c[dmg.alive & (dmg.d_f.max(1) > 0.1)].tolist(), wall=time.time() - t0)
-    json.dump(out, open(RES / f"e3x_{variant}_h{h:g}_s{seed}_G{G:g}{tag}.json", "w"))
+               damaged_alive_xy=c[dmg.alive & (dmg.d_f.max(1) > 0.1)].tolist(), wall=time.time() - t0,
+               pd_kw=pd_kw or {}, area_dead=st.area[~dmg.alive].tolist(), Df_dead=dmg.D_f[~dmg.alive].tolist(),
+               g_dead=(dmg.Y0 + dmg.s_on * dmg.Es)[~dmg.alive].tolist(),
+               off_alive_xy=c[dmg.alive & dmg.off_f.any(1)].tolist())
+    OUT.mkdir(parents=True, exist_ok=True)
+    json.dump(out, open(OUT / f"e3x_{variant}_h{h:g}_s{seed}_G{G:g}{tag}.json", "w"))
     return f"{variant} h={h} s={seed}{tag}: m={out['m']} substeps={st.substeps} cpu={out['cpu']:.0f}s " \
            f"wall={out['wall']:.0f}s " \
            f"tip={rows[-1]['tip']:.1f} lam={rows[-1]['lam']:.3f}"

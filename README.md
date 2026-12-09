@@ -40,6 +40,7 @@ Every script documents its stages and options in its docstring. The stored resul
 | | Fracture-energy sweep | `E3_G=<G> python experiments/e3_pureshear.py run cb 0.4` |
 | | Energy balance of the tear | `python experiments/e3_mechanism.py` |
 | | Pure-shear tear, XPBD | `python experiments/e3_xpbd.py run` |
+| | Crack-band remedies in XPBD (budget erosion, bounded damage rate; off by default) | `python experiments/e3_remedies.py jobs full`, each line with `one`, then `report full` |
 | E4 | Fiber-guided crack deflection | `E4_SEEDS=all python experiments/e4_deflection.py run` |
 | E5 | Refinement ahead of damage, quasi-static | `E5_SEEDS=all python experiments/e5_adaptive.py run` |
 | | Refinement in XPBD | `python experiments/e5_xpbd.py run` |

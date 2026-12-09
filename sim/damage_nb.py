@@ -195,7 +195,7 @@ class DamageNB:
 def _coupled(n, x, v, w, Dm_inv, area, dt, x_end, fixed, order, first,
              X, T, A, zone, e0s, mu, k1, k2, kap, E0, c0, Gf, eps_er, es_min, regularise, es_local,
              instant, dd_max, band, budget, eps_b, tau_c, h_ref, d_f, on_f, mode, E_on, s_on, Y0, Es, chi, h, oversized,
-             alive, D_f, off_f, acc):
+             alive, D_f, off_f, acc, coupled):
     m = T.shape[0]
     s_m, s_f = np.empty(m), np.empty((m, 2))
     F = np.empty((m, 2, 2))
@@ -210,8 +210,12 @@ def _coupled(n, x, v, w, Dm_inv, area, dt, x_end, fixed, order, first,
                 if fixed[i, d]:
                     tgt[i, d] = x0[i, d] + frac * (x_end[i, d] - x0[i, d])
         _factors(d_f, alive, s_m, s_f)
-        n_inv += xpbd._substeps(x, v, w, T, Dm_inv, area, A, s_m, s_f, alive, mu, k1, k2, kap, dt, 1,
-                                tgt, fixed, order, first + it, 0.0, 1.0, 1, lam)
+        if coupled:
+            n_inv += xpbd._substeps_block(x, v, w, T, Dm_inv, area, A, s_m, s_f, alive, mu, k1, k2, kap, dt, 1,
+                                          tgt, fixed, order, first + it, 1.0, 1, lam)
+        else:
+            n_inv += xpbd._substeps(x, v, w, T, Dm_inv, area, A, s_m, s_f, alive, mu, k1, k2, kap, dt, 1,
+                                    tgt, fixed, order, first + it, 0.0, 1.0, 1, lam)
         _element_F(x, T, Dm_inv, F)
         n_er += _update(F, area, dt, X, T, A, zone, e0s, mu, k1, k2, kap, E0, c0, Gf, eps_er, es_min,
                         regularise, es_local, instant, dd_max, band, budget, eps_b, tau_c, h_ref, d_f, on_f, mode,
@@ -219,15 +223,16 @@ def _coupled(n, x, v, w, Dm_inv, area, dt, x_end, fixed, order, first,
     return n_inv, n_er
 
 
-def step_coupled(state, dmg, dt, n_sub=1, targets=None):
+def step_coupled(state, dmg, dt, n_sub=1, targets=None, coupled=False):
     """n_sub XPBD substeps of size dt / n_sub (verified scheme: 1 sweep, beta = 0), each followed
-    by a damage update. Fixed DOFs move linearly to `targets` over the call. Returns (#skipped
+    by a damage update. Fixed DOFs move linearly to `targets` over the call. coupled: per-element
+    3x3 solve (xpbd._substeps_block) instead of one constraint at a time. Returns (#skipped
     inverted element updates, #eroded)."""
     st = state
     assert st.T is dmg.T or np.array_equal(st.T, dmg.T)
     x_end = st.x.copy() if targets is None else np.ascontiguousarray(targets, float)
     n_inv, n_er = _coupled(n_sub, st.x, st.v, st.w, st.Dm_inv, st.area, dt / n_sub, x_end, st.fixed,
-                           st.order, st.substeps, *dmg._args())
+                           st.order, st.substeps, *dmg._args(), coupled)
     st.substeps += n_sub
     st.n_inverted += n_inv
     return n_inv, n_er

@@ -56,11 +56,11 @@ def strip(h, langer_deg, seed=0, rho=RHO):
     return st, left, right
 
 
-def pull(h, langer_deg, T_load, dt, lam_grid=LAM_GRID, seg=50, seed=0, rho=RHO):
+def pull(h, langer_deg, T_load, dt, lam_grid=LAM_GRID, seg=50, seed=0, rho=RHO, coupled=False):
     """Cosine-eased pull (zero grip velocity at start and end) to lam_grid[-1] over T_load with
     substep dt. The grip target is updated every `seg` substeps (one `step` call: a frame), so the
     grip path is smooth; piecewise-linear coarse targets excite undamped stress waves.
-    Records the state at each stretch in lam_grid. Returns dict of arrays."""
+    Records the state at each stretch in lam_grid. coupled: per-element 3x3 solve (xpbd.step). Returns dict of arrays."""
     st, left, right = strip(h, langer_deg, seed, rho)
     m = len(st.T)
     s_m, s_f, alive = np.ones(m), np.ones((m, 2)), np.ones(m, bool)
@@ -74,7 +74,7 @@ def pull(h, langer_deg, T_load, dt, lam_grid=LAM_GRID, seg=50, seed=0, rho=RHO):
             k += n
             tg = st.x.copy()
             tg[right, 0] = L * lam_of(k * dt)
-            xpbd.step(st, P, s_m, s_f, alive, n * dt, n, tg)
+            xpbd.step(st, P, s_m, s_f, alive, n * dt, n, tg, coupled=coupled)
         U, K = xpbd.energies(st, P, s_m, s_f, alive)
         F = xpbd.element_F(st)
         for key, val in (("lam", lam_of(k * dt)),
@@ -263,7 +263,7 @@ def e1c():
 
 
 # ------------------------------------------------------------------ hold (stability)
-def hold(ang, dt, lam=LAM, h=0.5, n=300_000, omega=1.0, n_iter=1, rho=RHO):
+def hold(ang, dt, lam=LAM, h=0.5, n=300_000, omega=1.0, n_iter=1, rho=RHO, coupled=False):
     """Start at the exact homogeneous solution, hold the grips for n substeps."""
     l2 = analytic_uniaxial(lam, P, FIBRE[ang])[0]
     st, left, right = strip(h, ang, rho=rho)
@@ -272,7 +272,7 @@ def hold(ang, dt, lam=LAM, h=0.5, n=300_000, omega=1.0, n_iter=1, rho=RHO):
     st.x[:] = st.X * [lam, l2]
     ref, errs, ku = ref_curve(ang, [lam])[0], [], []
     for _ in range(30):
-        xpbd.step(st, P, s_m, s_f, alive, n // 30 * dt, n // 30, omega=omega, n_iter=n_iter)
+        xpbd.step(st, P, s_m, s_f, alive, n // 30 * dt, n // 30, omega=omega, n_iter=n_iter, coupled=coupled)
         errs.append(xpbd.reaction_force(st, P, s_m, s_f, alive, right)[0] / W / ref - 1)
         U, K = xpbd.energies(st, P, s_m, s_f, alive)
         ku.append(K / U)

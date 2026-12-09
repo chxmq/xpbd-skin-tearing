@@ -65,10 +65,10 @@ def setup(variant, h, seed, G, pd_kw=None):
 DAMP_EVERY = 10      # substeps between applications of the optional velocity damping
 
 
-def run(job, T_load=T_LOAD, tag="", c_damp=0.0, dt_h=DT_H, lam_end=LAM_END, pd_kw=None):
+def run(job, T_load=T_LOAD, tag="", c_damp=0.0, dt_h=DT_H, lam_end=LAM_END, pd_kw=None, coupled=False):
     """c_damp (1/s): mass-proportional viscous damping, v *= exp(-c_damp * dt) applied every DAMP_EVERY
     substeps (0 = none, the verified scheme). dt_h overrides DT_H (dt_sub = dt_h * h). pd_kw: extra DamageParams
-    (R1 budget, R2 tau_c; see experiments/e3_remedies.py)."""
+    (R1 budget, R2 tau_c; see experiments/e3_remedies.py). coupled: per-element 3x3 XPBD solve (step_coupled)."""
     variant, h, seed, G = job
     t0 = time.time()
     st, dmg, top, bot, c = setup(variant, h, seed, G, pd_kw)
@@ -86,10 +86,11 @@ def run(job, T_load=T_LOAD, tag="", c_damp=0.0, dt_h=DT_H, lam_end=LAM_END, pd_k
         if c_damp > 0.0:
             x0 = st.x.copy()
             for j in range(SEG // DAMP_EVERY):  # same linear target path as one call of SEG substeps
-                step_coupled(st, dmg, DAMP_EVERY * dt, DAMP_EVERY, x0 + (tg - x0) * (j + 1) * DAMP_EVERY / SEG)
+                step_coupled(st, dmg, DAMP_EVERY * dt, DAMP_EVERY, x0 + (tg - x0) * (j + 1) * DAMP_EVERY / SEG,
+                             coupled=coupled)
                 st.v *= np.exp(-c_damp * DAMP_EVERY * dt)
         else:
-            step_coupled(st, dmg, SEG * dt, SEG, tg)
+            step_coupled(st, dmg, SEG * dt, SEG, tg, coupled=coupled)
         R = react()
         dy = 0.5 * PS.H0 * (lam - lam0)  # top moves +dy, bottom -dy
         Wext += 0.5 * (R[0] + R0[0]) * dy - 0.5 * (R[1] + R0[1]) * dy

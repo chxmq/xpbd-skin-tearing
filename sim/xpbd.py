@@ -15,6 +15,11 @@ Two modes (same code, different parameters):
 - interactive: fixed frame dt (e.g. 1/60 s) and an n_sub that fits the time budget. With physical
   skin stiffness this is NOT usable: dt_sub is 100x too large and the solve diverges (E1).
 
+Option coupled=True (default off): the (up to) three constraints of an element are solved together,
+d lambda = -(J W J^T + alpha_tilde)^-1 (c + alpha_tilde lambda), a 3x3 SPD solve per element. This is one
+Gauss-Newton step on the element's incremental potential (Woodbury): it differs from a Newton block step
+only by the curvature term sum_k lambda_k grad^2 C_k, which needs Hessians and can be indefinite.
+
 Damage coupling: s_m (m,), s_f (m,2), alive (m,) are frozen during a call to
 `step`. To update damage between substeps call `step(..., dt=dt_sub, n_sub=1)` in a loop and
 read `element_F(state)` in between; per-call overhead is a few microseconds.
@@ -146,6 +151,101 @@ def _substeps(x, v, w, T, Dm_inv, area, A, s_m, s_f, alive, mu, k1, k2, kap,
     return n_inv
 
 
+@njit(cache=True)
+def _substeps_block(x, v, w, T, Dm_inv, area, A, s_m, s_f, alive, mu, k1, k2, kap,
+                    dt, n, x_end, fixed, order, first, omega, n_iter, lam):
+    """As _substeps (beta = 0), but the active constraints of each element are solved together:
+    d lambda = -omega (J W J^T + alpha_tilde)^-1 (c + alpha_tilde lambda), J (na x 6), na <= 3 active
+    (alive, s_k >= S_MIN, psi_k >= PSI_EPS). The matrix is SPD (alpha_tilde > 0), so Gaussian
+    elimination without pivoting; with na = 1 it is the scalar update, operation for operation."""
+    nn, m = x.shape[0], T.shape[0]
+    x0 = x.copy()
+    xp = np.empty_like(x)
+    F, P = np.empty((2, 2)), np.empty((2, 2))
+    g = np.empty((3, 3, 2))  # gradient of constraint k at node a
+    act = np.empty(3, np.int64)
+    S, r, at = np.empty((3, 3)), np.empty(3), np.empty(3)
+    n_inv = 0
+    for it in range(n):
+        frac = (it + 1) / n
+        xp[:] = x
+        for i in range(nn):
+            for d in range(2):
+                if fixed[i, d]:
+                    x[i, d] = x0[i, d] + frac * (x_end[i, d] - x0[i, d])
+                else:
+                    x[i, d] += dt * v[i, d]
+        lam[:] = 0.0
+        for itr in range(n_iter):
+            fwd = (first + it + itr) % 2 == 0
+            for j in range(m):
+                e = order[j] if fwd else order[m - 1 - j]
+                if not alive[e]:
+                    continue
+                na, bad = 0, False
+                for k in range(3):
+                    s = s_m[e] if k == 0 else s_f[e, k - 1]
+                    if s < S_MIN:
+                        continue
+                    C, J = _constraint(x, T, Dm_inv, A, e, k, mu, k1, k2, kap, F, P, g[na])
+                    if J <= 0.0:
+                        bad = True
+                        break
+                    if C == 0.0:
+                        continue
+                    act[na] = k
+                    at[na] = 1.0 / (area[e] * s * dt * dt)
+                    r[na] = -C - at[na] * lam[e, k]
+                    na += 1
+                if bad:
+                    n_inv += 1
+                    continue
+                if na == 0:
+                    continue
+                for p in range(na):  # S = J W J^T + diag(alpha_tilde)
+                    for q in range(p, na):
+                        sp = 0.0
+                        for a in range(3):
+                            i = T[e, a]
+                            for d in range(2):
+                                sp += w[i, d] * (g[p, a, d] * g[q, a, d])  # = w g^2 of the scalar code
+                        S[p, q] = S[q, p] = sp
+                    S[p, p] = S[p, p] + at[p]
+                for p in range(na):  # forward elimination (SPD: no pivoting)
+                    if not S[p, p] > 0.0:  # pivot >= alpha_tilde in exact arithmetic; lost to overflow/cancellation
+                        bad = True
+                        break
+                    for q in range(p + 1, na):
+                        f = S[q, p] / S[p, p]
+                        for c in range(p, na):
+                            S[q, c] -= f * S[p, c]
+                        r[q] -= f * r[p]
+                if bad:
+                    n_inv += 1
+                    continue
+                for p in range(na - 1, -1, -1):  # back substitution
+                    for q in range(p + 1, na):
+                        r[p] -= S[p, q] * r[q]
+                    r[p] = r[p] / S[p, p]
+                for p in range(na):  # r becomes d lambda
+                    r[p] = omega * r[p]
+                    if not np.isfinite(r[p]):
+                        bad = True
+                if bad:  # overflow (exp/1/J^3) in a near-degenerate element
+                    n_inv += 1
+                    continue
+                for p in range(na):
+                    lam[e, act[p]] += r[p]
+                    for a in range(3):
+                        i = T[e, a]
+                        for d in range(2):
+                            x[i, d] += w[i, d] * g[p, a, d] * r[p]
+        for i in range(nn):
+            for d in range(2):
+                v[i, d] = (x[i, d] - xp[i, d]) / dt
+    return n_inv
+
+
 def make_state(X, T, A, rho, fixed_mask, shuffle_seed=None):
     """Solver state. X (n,2) mm, T (m,3) CCW, A (m,2,2) fibre unit vectors, rho t/mm^3.
     fixed_mask (n,) or (n,2) bool: per node or per DOF (e.g. sliding grips fix x only).
@@ -165,22 +265,28 @@ def make_state(X, T, A, rho, fixed_mask, shuffle_seed=None):
         order=np.arange(len(T)), rng=None if shuffle_seed is None else np.random.default_rng(shuffle_seed))
 
 
-def step(state, params, s_m, s_f, alive, dt, n_sub=1, targets=None, beta=0.0, omega=1.0, n_iter=1):
+def step(state, params, s_m, s_f, alive, dt, n_sub=1, targets=None, beta=0.0, omega=1.0, n_iter=1,
+         coupled=False):
     """Advance `state` in place by dt with n_sub substeps (dt_sub = dt / n_sub).
     params: material dict (mu, k1, k2, kappa). targets (n,2): positions of the fixed DOFs at the
     end of the call, reached linearly over the substeps (None: hold). beta: XPBD stiffness-
     proportional damping (s), default 0. omega (under-relaxation of d lambda) and n_iter (Gauss-
     Seidel sweeps per substep, lambdas accumulated) exist for the E1 stability study; defaults are
-    the verified scheme. Returns the number of element updates skipped because
+    the verified scheme. coupled: solve the constraints of each element together (_substeps_block;
+    no damping). Returns the number of element updates skipped because
     J <= 0 or the update overflowed (also accumulated in state.n_inverted)."""
     st = state
     x_end = st.x.copy() if targets is None else np.ascontiguousarray(targets, float)
     order = st.order if st.rng is None else st.rng.permutation(len(st.T))
-    n_inv = _substeps(st.x, st.v, st.w, st.T, st.Dm_inv, st.area, st.A,
-                      np.ascontiguousarray(s_m, float), np.ascontiguousarray(s_f, float),
-                      np.ascontiguousarray(alive, np.bool_), params["mu"], params["k1"],
-                      params["k2"], params["kappa"], dt / n_sub, n_sub, x_end, st.fixed, order,
-                      st.substeps, beta, omega, n_iter, np.zeros((len(st.T), 3)))
+    args = (st.x, st.v, st.w, st.T, st.Dm_inv, st.area, st.A,
+            np.ascontiguousarray(s_m, float), np.ascontiguousarray(s_f, float),
+            np.ascontiguousarray(alive, np.bool_), params["mu"], params["k1"],
+            params["k2"], params["kappa"], dt / n_sub, n_sub, x_end, st.fixed, order, st.substeps)
+    if coupled:
+        assert beta == 0.0, "coupled solve has no damping term"
+        n_inv = _substeps_block(*args, omega, n_iter, np.zeros((len(st.T), 3)))
+    else:
+        n_inv = _substeps(*args, beta, omega, n_iter, np.zeros((len(st.T), 3)))
     st.substeps += n_sub
     st.n_inverted += n_inv
     return n_inv

@@ -7,6 +7,9 @@ and the straight path (+y), positive toward +x. Controls: isotropic fibre term (
 three random meshes per angle (paths should not follow mesh lines).
 E4_ONSET=e2: check runs with E0/c0 of the corrected E2 fit (results/e2_calibration.json, goh_Middle, selected
 model) instead of ONSET_E3_E6; reads and writes results/e4_onset_check/.
+E4_MESH=lattice: the same runs on uniform right-triangle grids (sim.mesh.lattice_points, spacing h) rotated by
+0, 30 and 60 deg about the notch tip instead of the jittered meshes, fibre angles fixed; writes
+results/e4_mesh_rotation/e4_<case>_r<rotation>.json.
 Usage: python experiments/e4_deflection.py run | report
 """
 import os, sys, json, time
@@ -34,12 +37,16 @@ OUT = RES if HOLD else RES / "no_hold"         # E4_HOLD=0: comparison runs with
 if os.environ.get("E4_ONSET") == "e2":
     _s = json.load(open(RES / "e2_calibration.json"))["goh_Middle"]
     CAL, OUT = {k: _s["fits"][_s["selected"]][k] for k in ("E0", "c0")}, OUT / "e4_onset_check"
+LATTICE = os.environ.get("E4_MESH") == "lattice"
+if LATTICE:
+    OUT = OUT / "e4_mesh_rotation"
 
 
 def run(job):
-    tag, phi_deg, iso, seed, h = job
+    tag, phi_deg, iso, seed, h = job[:5]
+    rot = job[5] if len(job) > 5 else None   # lattice rotation (deg); None = jittered mesh of this seed
     t0, cpu0 = time.time(), time.process_time()
-    X, T = sent(L, W, A0, h=h, band=7.0, seed=seed)
+    X, T = sent(L, W, A0, h=h, band=7.0, seed=seed, lattice=rot)
     p = dict(GOH_SKIN, kappa=1.0 / 3.0) if iso else GOH_SKIN
     A = fibre_dirs(np.deg2rad(phi_deg), p["gamma"], len(T))
     qs = QS(X, T, A, p)
@@ -72,15 +79,15 @@ def run(job):
             print(f"  [{tag}] u={u:.2f} F={Fx:.1f} ytip={ytip:.2f} dead={int(dead.sum())}", flush=True)
         if ytip > W / 2 - 1.5 or (len(rows) > 5 and Fx < 0.05 * max(r["F"] for r in rows)):
             break
-    out = dict(tag=tag, phi=phi_deg, iso=iso, seed=seed, h=h, rows=rows, dead_xy=c[~dmg.alive].tolist(),
+    out = dict(tag=tag, phi=phi_deg, iso=iso, seed=seed, rot=rot, h=h, n_elem=len(T), rows=rows, dead_xy=c[~dmg.alive].tolist(),
                modes=np.bincount(dmg.mode.ravel(), minlength=3).tolist(), E0=CAL["E0"], c0=CAL["c0"],
                modes_eroded=np.bincount(dmg.mode[~dmg.alive].ravel(), minlength=3).tolist(),
                oversized=np.bincount(dmg.mode[dmg.oversized], minlength=3).tolist(),   # per route, like modes
                onset_h=dmg.h[dmg.on_f].tolist(), onset_mode=dmg.mode[dmg.on_f].tolist(),
                wall=time.time() - t0, cpu=time.process_time() - cpu0)
     OUT.mkdir(exist_ok=True)
-    json.dump(out, open(OUT / f"e4_{tag}_s{seed}.json", "w"))
-    return f"{tag} s={seed}: dead={int((~dmg.alive).sum())} steps={len(rows)}"
+    json.dump(out, open(OUT / (f"e4_{tag}_s{seed}.json" if rot is None else f"e4_{tag}_r{rot}.json"), "w"))
+    return f"{tag} s={seed} r={rot}: dead={int((~dmg.alive).sum())} steps={len(rows)}"
 
 
 def deflection(dead_xy):
@@ -121,8 +128,8 @@ def report():
     out = {}
     for p in sorted(q for q in glob.glob(str(OUT / "e4_*.json")) if "summary" not in q):
         r = json.load(open(p)); ang, length = deflection(r["dead_xy"]); loc = local_orientation(r["dead_xy"])
-        out[Path(p).stem] = dict(phi=r["phi"], iso=r["iso"], seed=r["seed"], deflection=ang, local=loc, length=length, modes=r["modes"])
-        print(f"{Path(p).stem:22s} phi={r['phi']:5.1f} iso={r['iso']} global={ang:6.1f} deg  local |angle|={loc:5.1f} deg  "
+        out[Path(p).stem] = dict(phi=r["phi"], iso=r["iso"], seed=r["seed"], rot=r.get("rot"), deflection=ang, local=loc, length=length, modes=r["modes"])
+        print(f"{Path(p).stem:22s} phi={r['phi']:5.1f} iso={r['iso']} rot={r.get('rot')} global={ang:6.1f} deg  local |angle|={loc:5.1f} deg  "
               f"length={length:.1f} mm  modes={r['modes']}")
     json.dump(out, open(OUT / "e4_summary.json", "w"), indent=1)
 
@@ -131,7 +138,11 @@ if __name__ == "__main__":
     if sys.argv[1] == "run":
         jobs = [(f"phi{p}", p, False, 0, 0.45) for p in (0, 30, 45, 60, 90)] + \
                [("iso", 0, True, 0, 0.45), ("phi45", 45, False, 1, 0.45), ("phi45", 45, False, 2, 0.45)]
-        if os.environ.get("E4_SEEDS") == "all":  # the full set: three meshes per case
+        if LATTICE:  # extreme and least deflection angles plus the control first, then 30/60 deg
+            jobs = [(t, p, t == "iso", 0, 0.45, r) for t, p in (("phi0", 0), ("phi90", 90), ("phi45", 45), ("iso", 0),
+                    ("phi30", 30), ("phi60", 60)) for r in (0, 30, 60)]
+            jobs = [j for j in jobs if not (OUT / f"e4_{j[0]}_r{j[5]}.json").exists()]   # resume
+        elif os.environ.get("E4_SEEDS") == "all":  # the full set: three meshes per case
             jobs = [(f"phi{p}", p, False, s, 0.45) for s in (0, 1, 2) for p in (0, 30, 45, 60, 90)] + \
                    [("iso", 0, True, s, 0.45) for s in (0, 1, 2)]
             jobs = [j for j in jobs if not (OUT / f"e4_{j[0]}_s{j[3]}.json").exists()]   # resume

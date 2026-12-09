@@ -19,10 +19,15 @@ Two stages, each fixed before its runs (9 Dec 2026):
       every run tears through the window, none excluded;
   P2: at h = 0.6, 0.4 and 0.2 mm the mean XPBD G_c/G within +-15 % of the mean quasi-static R1 G_c/G.
   Full-study runs that repeat a screening run must be bit-identical to it (checked by `report full`).
-Usage: python experiments/e3_remedies.py jobs screen | jobs full     (one job per line, longest first)
+- factorial (results/e3_remedies/): R1 alone and R2 alone (l = 1.2 mm) as the full study's XPBD runs (h = 0.6-0.14 mm,
+  seeds 0-2), the screening runs at 0.4 and 0.2 mm (seed 0) reused; with the stored E3x crack band (baseline) and CHOSEN
+  a 2 x 2 at five sizes x 3 meshes. `report factorial`: G_c/G and G_dmg/G per size, spread, band thickness, crack
+  speed, tearing, energy balance over time (seed 0, h = 0.4 and 0.2 mm; figs/e3x_energy_balance.pdf). Reported, not
+  judged: no criteria were set for it.
+Usage: python experiments/e3_remedies.py jobs screen|full|factorial  (one job per line, longest first)
        python experiments/e3_remedies.py one <stage> xpbd <config> <h> <seed> [T_load factor]
                                          | one <stage> qs <variant> <h> <seed>
-       python experiments/e3_remedies.py report screen|full
+       python experiments/e3_remedies.py report screen|full|factorial
 Run jobs detached, e.g. jobs full > j.txt; nohup xargs -P 4 -L 1 python3 experiments/e3_remedies.py one < j.txt
 """
 import glob
@@ -46,6 +51,7 @@ for _l in L_R2:
     CONFIGS[f"r1r2l{_l:g}"] = dict(budget=True, tau_c=_l / C_WAVE)
 SCREEN_H, FULL_H = (0.4, 0.2), (0.6, 0.4, 0.28, 0.2, 0.14)
 CHOSEN = "r1r2l1.2"      # by the selection rule above, from the screening
+FACTORIAL = ("base", "r1", "r2l1.2", CHOSEN)  # 2 x 2: neither, R1, R2, both (report factorial)
 P1_MAX, P2_MAX = 0.218, 0.15  # success criteria (see above)
 
 
@@ -61,6 +67,10 @@ def wave_speed(lam=None, rho=X.RHO, eps=1e-4):
 def jobs(which, cfg=CHOSEN):
     if which == "screen":
         J = [("xpbd", c, h, 0) for c in CONFIGS for h in SCREEN_H] + [("qs", "cbr1", h, 0) for h in (0.6, 0.4)]
+    elif which == "factorial":  # each option alone, as the full study's XPBD runs; identical screening runs reused
+        J = [("xpbd", c, h, s) for c in FACTORIAL[1:3] for h in FULL_H for s in (0, 1, 2)
+             if not (DIRS["screen"] / f"e3x_cb_h{h:g}_s{s}_G5_{c}.json").exists()]
+        which = "full"
     else:
         J = [("xpbd", cfg, h, s) for h in FULL_H for s in (0, 1, 2)]
         if CONFIGS[cfg].get("tau_c"):  # R2 makes the toughness rate dependent: loading-rate check, T_load x 2
@@ -197,7 +207,8 @@ def criteria(xr, qr, cfg=CHOSEN):
 
 def report(which):
     d = DIRS[which]
-    xr = [xrow(p) for p in sorted(glob.glob(str(d / "e3x_cb_h*_G5_*.json")))]
+    pat = f"e3x_cb_h*_G5_{CHOSEN}*.json" if which == "full" else "e3x_cb_h*_G5_*.json"  # factorial runs: report factorial
+    xr = [xrow(p) for p in sorted(glob.glob(str(d / pat)))]
     qr = [qrow(p) for p in sorted(glob.glob(str(d / "e3_ps_*_G5.json")))]
     qref = {(r["h"], r["seed"]): qrow(p) for p in glob.glob(str(ROOT / "results" / "e3_ps_cb_h*_G5.json"))
             for r in [json.load(open(p))]}  # stored quasi-static crack band
@@ -245,11 +256,172 @@ def report(which):
     print(md)
 
 
+EB_H = (0.4, 0.2)  # energy balance over time: seed 0 of each factorial configuration at these sizes
+
+
+def fpath(cfg, h, s):
+    """Stored run of a factorial cell: the E3x crack band (base), else the full-study run, else the identical screening
+    run (same settings and mesh; jobs factorial does not repeat it)."""
+    name = f"e3x_cb_h{h:g}_s{s}_G5"
+    if cfg == "base":
+        return ROOT / "results" / f"{name}.json", "E3x"
+    for st in ("full", "screen"):
+        if (DIRS[st] / f"{name}_{cfg}.json").exists():
+            return DIRS[st] / f"{name}_{cfg}.json", st
+    return None, None
+
+
+def band_widths(r):
+    """Eroded band thickness in projected element widths (as band_widths in e3_mechanism.py): sum over eroded elements
+    of A_e / w_e, w_e = extent along the load axis y, over the crack growth; centroids matched on the regenerated mesh."""
+    from scipy.spatial import cKDTree
+    from sim.damage import projected_width
+    from sim.mesh import trouser
+    Xm, T = trouser(PS.L, PS.H0, PS.A0, h=r["h"], band=1.5, seed=r["seed"])
+    P = Xm[T]
+    area = 0.5 * np.abs((P[:, 1, 0] - P[:, 0, 0]) * (P[:, 2, 1] - P[:, 0, 1])
+                        - (P[:, 2, 0] - P[:, 0, 0]) * (P[:, 1, 1] - P[:, 0, 1]))
+    dist, idx = cKDTree(P.mean(1)).query(np.array(r["dead_xy"]).reshape(-1, 2))
+    if not len(idx) or dist.max() > 1e-6:  # mesh no longer the run's mesh
+        return np.nan
+    return (area[idx] / projected_width(Xm, T[idx], np.tile([0.0, 1.0], (len(idx), 1)))).sum() / (r["rows"][-1]["tip"] - PS.A0)
+
+
+def frow(cfg, h, s):
+    p, src = fpath(cfg, h, s)
+    if p is None:
+        return None
+    r = json.load(open(p))
+    m, R = X.metrics(r), r["rows"]
+    t, tip = np.array([q["t"] for q in R]), np.array([q["tip"] for q in R])
+    i, j = np.argmax(tip >= 11.0), np.argmax(tip >= 32.0)  # first rows with the tip past the window's ends
+    tore = bool(tip[-1] > 32 and np.isfinite(m.get("G_dmg", np.nan)))
+    return dict(cfg=cfg, h=r["h"], seed=r["seed"], src=src, Gc=m.get("G_end", np.nan) / r["G"],
+                Gdmg=m.get("G_dmg", np.nan) / r["G"], band_w=band_widths(r),
+                v=(tip[j] - tip[i]) / (t[j] - t[i]) / 1e3 if tore else np.nan,
+                # rows are equally spaced in t: time while advancing = (t[j] - t[i]) x share of rows with growth
+                v_run=(tip[j] - tip[i]) / (t[j] - t[i]) / np.mean(np.diff(tip[i:j + 1]) > 0) / 1e3 if tore else np.nan,
+                resid=m.get("budget_resid", np.nan), K=m.get("K_end_over_Wext", np.nan), tore=tore)
+
+
+def spread(mu):
+    v = list(mu.values())
+    return (max(v) - min(v)) / np.mean(v) if len(v) > 1 else np.nan
+
+
+def energy_balance(names):
+    """W_ext = U + K + D + eroded + D_damp + residual over time, seed 0 at EB_H. D_damp = 0: no velocity damping in these
+    runs (c_damp = 0); XPBD's own numerical dissipation is not stored as a term and stays in the residual, with the
+    quadrature error of W_ext. One CSV per run in results/e3_remedies/energy/, figure figs/e3x_energy_balance.pdf."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from experiments.figstyle import C1, C2, C3, W2, panel_labels
+    cols, out, runs = ["t", "lam", "tip", "Wext", "U", "K", "D", "Er"], [], {}
+    (OUT / "energy").mkdir(parents=True, exist_ok=True)
+    for cfg in FACTORIAL:
+        for h in EB_H:
+            p, src = fpath(cfg, h, 0)
+            r = json.load(open(p))
+            assert r.get("c_damp", 0.0) == 0.0
+            a = np.array([[q[c] for c in cols] for q in r["rows"]])
+            res = a[:, 3] - a[:, 4:].sum(1)
+            np.savetxt(OUT / "energy" / f"e3x_energy_{cfg}_h{h:g}_s0.csv", np.c_[a, 0 * res, res],
+                       fmt="%.6g", delimiter=",", header=",".join(cols + ["D_damp", "resid"]), comments="")
+            runs[(cfg, h)] = a, res
+            tip, W = a[:, 2], a[:, 3]
+            i, j = np.argmax(tip >= 11.0), np.argmax(tip >= 32.0)
+            pre = (a[:, 6] == 0) & (a[:, 1] >= 1.02)  # loaded, before any damage
+            out.append(dict(cfg=cfg, h=h, src=src, **{k: a[-1, c] / W[-1] for k, c in (("U", 4), ("K", 5), ("D", 6),
+                                                                                        ("Er", 7))},
+                            D_damp=0.0, resid=res[-1] / W[-1], resid_pre=res[pre][-1] / W[pre][-1] if pre.any() else np.nan,
+                            booked_rate=(a[j, 6] + a[j, 7] - a[i, 6] - a[i, 7]) / (tip[j] - tip[i]) / r["G"],
+                            resid_rate=(res[j] - res[i]) / (tip[j] - tip[i]) / r["G"]))
+    terms = [(4, C1, "Stored $U$"), (6, C2, "Damage $D$"), (7, C3, "Eroded"), (5, "#f2a600", "Kinetic $K$")]
+    fig, ax = plt.subplots(2, 4, figsize=(W2, 3.6), sharex=True, sharey=True, layout="constrained")
+    for i, h in enumerate(EB_H):
+        for j, cfg in enumerate(FACTORIAL):
+            a, res = runs[(cfg, h)]
+            k = a[:, 6] > 0  # from the first damage on (before it, U is all of W_ext); x: crack tip, monotone in t
+            ax[i, j].stackplot(a[k, 2], *[a[k, c] / a[k, 3] for c, _, _ in terms], res[k] / a[k, 3], lw=0,
+                               colors=[c for _, c, _ in terms] + ["#d9d9d9"], labels=[s for *_, s in terms] + ["Residual"])
+            ax[i, j].set(ylim=(0, 1), xlim=(PS.A0, 34), title=f"{names[cfg]}, $h$ = {h:g} mm" if i == 0 else f"$h$ = {h:g} mm",
+                         xlabel="Crack-tip position (mm)" if i == 1 else "",
+                         ylabel="Share of $W_\\mathrm{ext}(t)$" if j == 0 else "")
+    fig.legend(*ax[0, 0].get_legend_handles_labels(), loc="outside upper center", ncol=6)
+    panel_labels(ax.ravel())
+    fig.savefig(ROOT / "figs" / "e3x_energy_balance.pdf")
+    return out
+
+
+def factorial():
+    """2 x 2 factorial (base, R1, R2 at l = 1.2 mm, both) at FULL_H, seeds 0-2: per run, per size and per configuration,
+    and the energy balance over time. Writes results/e3_remedies/report_factorial.md and .json."""
+    names = dict(zip(FACTORIAL, ("A: baseline", "B: R1", "C: R2", "D: R1 + R2")))
+    rows = [q for c in FACTORIAL for h in FULL_H for s in (0, 1, 2) for q in [frow(c, h, s)] if q]
+    cell = {}
+    for q in rows:
+        cell.setdefault((q["cfg"], q["h"]), []).append(q)
+    ms = lambda v: f"{np.mean(v):.3f} +- {np.std(v, ddof=1):.3f}" if len(v) > 1 else f"{v[0]:.3f}"
+    L = ["# E3x 2 x 2 factorial of the options, generated by experiments/e3_remedies.py report factorial", "",
+         f"A = base (results/e3x_cb_*), B = r1, C = r2l1.2, D = r1r2l1.2 ({CHOSEN}); XPBD crack band, G = 5, settings of "
+         "the full study. src: E3x, full (results/e3_remedies/) or screen (the identical screening run). Gc = G_end/G "
+         "(damage + eroded energy at the end per unit crack growth); Gdmg = G_dmg/G (damage dissipation per unit crack "
+         "growth, tip in 11-32 mm); band_w = eroded band thickness in projected element widths (sum of A_e / w_e over "
+         "eroded elements per unit crack growth, w_e = extent along y); v = crack speed between the first rows with the tip "
+         f"past 11 and 32 mm, m/s (c = {C_WAVE / 1e3:g} m/s, longitudinal across the band), v_run = the same growth over the "
+         "time of the rows in which the tip advanced (v_run > v: the crack arrested in between); resid = (W_ext - U - K - D - "
+         "eroded) / W_ext and K = K / W_ext at the end; tore = tip past 32 mm with a measured Gdmg.", "",
+         "## Per run", ""] + table(rows, ["cfg", "h", "seed", "src", "Gc", "Gdmg", "band_w", "v", "v_run", "resid", "K", "tore"])
+    L += ["", "## Per configuration and size: mean +- SD over the meshes", "",
+          "| cfg | h | n | Gc | Gdmg | band_w | v (m/s) | v_run (m/s) | resid | all tore |", "|---|---|---|---|---|---|---|---|---|---|"]
+    L += [f"| {names[c]} | {h:g} | {len(v)} | " + " | ".join(ms([q[k] for q in v]) for k in ("Gc", "Gdmg", "band_w", "v", "v_run", "resid"))
+          + f" | {all(q['tore'] for q in v)} |" for (c, h), v in cell.items()]
+    rng, summ = np.random.default_rng(0), {}
+    for c in FACTORIAL:
+        g = {h: [q["Gc"] for q in cell[(c, h)]] for h in FULL_H if (c, h) in cell}
+        mu = {h: np.mean(a) for h, a in g.items()}
+        boot = [spread({h: np.mean(rng.choice(a, len(a))) for h, a in g.items()}) for _ in range(2000)]  # meshes resampled per size
+        summ[c] = dict(n=[len(a) for a in g.values()], spread=spread(mu), ci=np.percentile(boot, [2.5, 97.5]).tolist(),
+                       spread_dmg=spread({h: np.mean([q["Gdmg"] for q in cell[(c, h)]]) for h in g}),
+                       lo=min(mu.values()), hi=max(mu.values()), mean=float(np.mean(list(mu.values()))), tore=all(q["tore"] for q in rows if q["cfg"] == c),
+                       resid=float(np.mean([q["resid"] for q in rows if q["cfg"] == c])))
+    L += ["", "## Per configuration (spread = (max - min) / mean of the per-size means, as in report full)", "",
+          f"95 % interval: meshes resampled with replacement within each size (2000 draws; n = 3, so coarse). "
+          f"Reference: spread of the 1/h-scaled threshold {100 * P1_MAX:.1f} %.", "",
+          "| cfg | n per size | Gc spread | 95 % interval | below 1/h threshold | Gdmg spread | Gc range of per-size means "
+          "| mean of per-size means | all tore | mean resid |", "|---|---|---|---|---|---|---|---|---|---|"]
+    L += [f"| {names[c]} | {s['n']} | {100 * s['spread']:.1f} % | {100 * s['ci'][0]:.1f}-{100 * s['ci'][1]:.1f} % | "
+          f"{'yes' if s['spread'] < P1_MAX else 'no'} | {100 * s['spread_dmg']:.1f} % | {s['lo']:.2f}-{s['hi']:.2f} | "
+          f"{s['mean']:.2f} | {s['tore']} | {s['resid']:+.3f} |" for c, s in summ.items()]
+    cellf = lambda c: f"{names[c]}: spread {100 * summ[c]['spread']:.1f} %, Gc {summ[c]['lo']:.2f}-{summ[c]['hi']:.2f}"
+    d = lambda a, b: 100 * (summ[a]["spread"] - summ[b]["spread"])
+    L += ["", "## 2 x 2 (Gc spread across sizes; range of the per-size mean Gc)", "", "| | R2 off | R2 on (l = 1.2 mm) |",
+          "|---|---|---|", f"| R1 off | {cellf('base')} | {cellf('r2l1.2')} |", f"| R1 on | {cellf('r1')} | {cellf(CHOSEN)} |",
+          "", f"Change of the spread (points): R1 {d('r1', 'base'):+.1f} with R2 off, {d(CHOSEN, 'r2l1.2'):+.1f} with R2 on; "
+          f"R2 {d('r2l1.2', 'base'):+.1f} with R1 off, {d(CHOSEN, 'r1'):+.1f} with R1 on."]
+    eb = energy_balance(names)
+    L += ["", f"## Energy balance, seed 0 at h = {', '.join(f'{h:g}' for h in EB_H)} mm "
+          "(figs/e3x_energy_balance.pdf, results/e3_remedies/energy/*.csv)", "",
+          "W_ext = U + K + D + eroded + D_damp + residual. D_damp = 0 (no velocity damping, c_damp = 0). XPBD's numerical "
+          "dissipation is not stored as a term: it is part of the residual, with the quadrature error of W_ext. Shares of W_ext "
+          "at the end; resid_pre: residual share just before the first damage; booked_rate, resid_rate: growth of D + eroded "
+          "and of the residual per unit crack growth between the first rows past 11 and 32 mm, in units of G.", ""]
+    L += table([dict(q, cfg=names[q["cfg"]]) for q in eb],
+               ["cfg", "h", "src", "U", "K", "D", "Er", "D_damp", "resid", "resid_pre", "booked_rate", "resid_rate"])
+    md = "\n".join(L) + "\n"
+    (OUT / "report_factorial.md").write_text(md)
+    json.dump(dict(runs=rows, summary=summ, energy=eb), open(OUT / "report_factorial.json", "w"), indent=1, default=float)
+    print(md)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "jobs":
         for j in jobs(*sys.argv[2:4]):
             print(*j)
     elif sys.argv[1] == "one":
         one(*sys.argv[2:8])
+    elif sys.argv[2:3] == ["factorial"]:
+        factorial()
     else:
         report(sys.argv[2] if len(sys.argv) > 2 else "screen")

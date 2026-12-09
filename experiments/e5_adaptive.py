@@ -42,7 +42,8 @@ STAG_CAP = 80
 HOLD = os.environ.get("E5_HOLD", "1") != "0"   # hold the clamps while the staggered loop is at its cap
 OUT = RES if HOLD else RES / "no_hold"         # E5_HOLD=0: comparison runs without holding
 SNAPS = None  # experiments/demo.py sets a list to record every solver iteration; None in normal runs
-DAMAGE_ARRAYS = ("d_f", "on_f", "mode", "E_on", "s_on", "Y0", "Es", "chi", "h", "oversized", "alive", "zone", "e0_scale")
+DAMAGE_ARRAYS = ("d_f", "on_f", "mode", "E_on", "s_on", "Y0", "Es", "chi", "h", "oversized", "alive", "zone", "e0_scale",
+                 "D_f", "off_f")  # D_f, off_f: R1 state (per unit volume, so children copy it)
 
 
 def run(job):
@@ -164,15 +165,14 @@ if __name__ == "__main__":
         if os.environ.get("E5_SEEDS"):
             jobs = [(t, hb, ht, rr, sd) for sd in (1, 2) for (t, hb, ht, rr) in
                     [("uniform0.4", 0.4, None, None), ("adapt_r0.8", 1.2, H_TARGET, 0.8), ("adapt_r0.9", 1.2, H_TARGET, 0.9)]]
-        if os.environ.get("E5_SEEDS") == "more":  # review: n = 5 for the headline pair, n = 3 for a finer uniform reference
+        if os.environ.get("E5_SEEDS") == "more":  # n = 5 for the headline pair, n = 3 for a finer uniform reference
             jobs = [("uniform0.3", 0.3, None, None, sd) for sd in (1, 2)] + \
                    [(t, hb, ht, rr, sd) for sd in (3, 4) for (t, hb, ht, rr) in
                     [("uniform0.4", 0.4, None, None), ("adapt_r0.9", 1.2, H_TARGET, 0.9)]]
-        if os.environ.get("E5_SEEDS") == "all":   # the full set: n = 5 for the headline pair, n = 3 for the other uniform sizes and r_ref 0.8
+        if os.environ.get("E5_SEEDS") == "all":   # the full set: n = 5 for the headline pair, n = 3 for the other uniform sizes and r_ref 0.6-0.8
             jobs = [(f"uniform{h:g}", h, None, None, sd) for h in (1.2, 0.8, 0.55) for sd in range(3)] + \
                    [("uniform0.4", 0.4, None, None, sd) for sd in range(5)] + [("uniform0.3", 0.3, None, None, sd) for sd in range(3)] + \
-                   [(f"adapt_r{r:g}", 1.2, H_TARGET, r, 0) for r in (0.6, 0.7)] + \
-                   [("adapt_r0.8", 1.2, H_TARGET, 0.8, sd) for sd in range(3)] + [("adapt_r0.9", 1.2, H_TARGET, 0.9, sd) for sd in range(5)]
+                   [(f"adapt_r{r:g}", 1.2, H_TARGET, r, sd) for r in (0.6, 0.7, 0.8) for sd in range(3)] + [("adapt_r0.9", 1.2, H_TARGET, 0.9, sd) for sd in range(5)]
             jobs = [j for j in jobs if not (OUT / (f"e5_{j[0]}.json" if j[4] == 0 else f"e5_{j[0]}_s{j[4]}.json")).exists()]
             jobs.sort(key=lambda j: j[1] if j[2] is None else 9)   # longest (finest uniform) first
         with Pool(int(os.environ.get("E5_PROCS", "5"))) as p:

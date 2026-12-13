@@ -7,7 +7,7 @@ one damage update per substep (sim/damage_nb.step_coupled), cosine-eased pull to
 Variants: cb, local (band width frozen at h_ref = 0.4), naive (erode at onset), levine (erode when
 psi_f reaches G/(2h), h = sqrt(2 area)).
 Usage: python experiments/e3_xpbd.py run [h ...] | seeds variant[,v] seed[,s] [h ...] | diag | fix c_damp | report
-       | plot
+       | plot | iters n h seed (cb with n sweeps per substep -> results/e3x_iters/)
 """
 import os
 import sys
@@ -41,6 +41,8 @@ TIP_X = (12.0, 20.0, 28.0)
 HS = [0.6, 0.4, 0.28, 0.2, 0.14]
 WORKERS = int(os.environ.get("E3X_PROCS", "6"))  # shared machine: <= 6 processes
 OUT = RES            # where run() writes (experiments/e3_remedies.py points it at its own folder)
+if PS.ONSET_E2:      # E3_ONSET=e2 (see e3_pureshear.py): never next to the stored runs, whose names are the same
+    OUT = RES / "e3_onset_fm" / "xpbd"
 
 
 def setup(variant, h, seed, G, pd_kw=None):
@@ -65,10 +67,27 @@ def setup(variant, h, seed, G, pd_kw=None):
 DAMP_EVERY = 10      # substeps between applications of the optional velocity damping
 
 
-def run(job, T_load=T_LOAD, tag="", c_damp=0.0, dt_h=DT_H, lam_end=LAM_END, pd_kw=None, coupled=False):
+def fronts(dmg, c):
+    """Furthest centroid x of elements with any onset (x_on) and with a family at d >= 0.5 (x_d50); A0 if none."""
+    f = lambda sel: float(c[sel, 0].max()) if sel.any() else PS.A0  # noqa: E731
+    return dict(x_on=f(dmg.on_f.any(1)), x_d50=f((dmg.d_f >= 0.5).any(1)))
+
+
+def traced(dmg):
+    """Per-element onset data of the eroded elements, and onset counts (stored with trace=True)."""
+    dead = ~dmg.alive
+    return dict(h_dead=dmg.h[dead].tolist(), mode_dead=dmg.mode[dead].tolist(), oversized_dead=dmg.oversized[dead].tolist(),
+                n_onset=int(dmg.on_f.any(1).sum()), modes_onset=np.bincount(dmg.mode[dmg.on_f], minlength=3).tolist())
+
+
+def run(job, T_load=T_LOAD, tag="", c_damp=0.0, dt_h=DT_H, lam_end=LAM_END, pd_kw=None, coupled=False, trace=False,
+        n_iter=1):
     """c_damp (1/s): mass-proportional viscous damping, v *= exp(-c_damp * dt) applied every DAMP_EVERY
     substeps (0 = none, the verified scheme). dt_h overrides DT_H (dt_sub = dt_h * h). pd_kw: extra DamageParams
-    (R1 budget, R2 tau_c; see experiments/e3_remedies.py). coupled: per-element 3x3 XPBD solve (step_coupled)."""
+    (R1 budget, R2 tau_c; see experiments/e3_remedies.py). coupled: per-element 3x3 XPBD solve (step_coupled).
+    trace: every row also stores the onset and d >= 0.5 fronts (fronts), the result the eroded elements' onset data
+    (traced); the run itself is unchanged. n_iter: Gauss-Seidel sweeps per substep (damage_nb.step_coupled; 1 = the
+    verified scheme)."""
     variant, h, seed, G = job
     t0 = time.time()
     st, dmg, top, bot, c = setup(variant, h, seed, G, pd_kw)
@@ -87,10 +106,10 @@ def run(job, T_load=T_LOAD, tag="", c_damp=0.0, dt_h=DT_H, lam_end=LAM_END, pd_k
             x0 = st.x.copy()
             for j in range(SEG // DAMP_EVERY):  # same linear target path as one call of SEG substeps
                 step_coupled(st, dmg, DAMP_EVERY * dt, DAMP_EVERY, x0 + (tg - x0) * (j + 1) * DAMP_EVERY / SEG,
-                             coupled=coupled)
+                             coupled=coupled, n_iter=n_iter)
                 st.v *= np.exp(-c_damp * DAMP_EVERY * dt)
         else:
-            step_coupled(st, dmg, SEG * dt, SEG, tg, coupled=coupled)
+            step_coupled(st, dmg, SEG * dt, SEG, tg, coupled=coupled, n_iter=n_iter)
         R = react()
         dy = 0.5 * PS.H0 * (lam - lam0)  # top moves +dy, bottom -dy
         Wext += 0.5 * (R[0] + R0[0]) * dy - 0.5 * (R[1] + R0[1]) * dy
@@ -101,7 +120,7 @@ def run(job, T_load=T_LOAD, tag="", c_damp=0.0, dt_h=DT_H, lam_end=LAM_END, pd_k
         dead = ~alive
         tip = float(c[dead, 0].max()) if dead.any() else PS.A0
         rows.append(dict(lam=lam, t=k * dt, F=R[0], Wext=Wext, U=U, K=K, D=dmg.dissipated,
-                         Er=dmg.eroded, tip=tip, n_dead=int(dead.sum())))
+                         Er=dmg.eroded, tip=tip, n_dead=int(dead.sum()), **(fronts(dmg, c) if trace else {})))
         if tip > PS.L - 6.0:
             break
     out = dict(variant=variant, h=h, seed=seed, G=G, m=len(st.T), lam_c=PS.lam_c(G), rows=rows,
@@ -111,7 +130,11 @@ def run(job, T_load=T_LOAD, tag="", c_damp=0.0, dt_h=DT_H, lam_end=LAM_END, pd_k
                damaged_alive_xy=c[dmg.alive & (dmg.d_f.max(1) > 0.1)].tolist(), wall=time.time() - t0,
                pd_kw=pd_kw or {}, area_dead=st.area[~dmg.alive].tolist(), Df_dead=dmg.D_f[~dmg.alive].tolist(),
                g_dead=(dmg.Y0 + dmg.s_on * dmg.Es)[~dmg.alive].tolist(),
-               off_alive_xy=c[dmg.alive & dmg.off_f.any(1)].tolist())
+               off_alive_xy=c[dmg.alive & dmg.off_f.any(1)].tolist(), **(traced(dmg) if trace else {}))
+    if lam_end != LAM_END:
+        out["lam_end"] = lam_end
+    if n_iter != 1:
+        out["n_iter"] = n_iter
     OUT.mkdir(parents=True, exist_ok=True)
     json.dump(out, open(OUT / f"e3x_{variant}_h{h:g}_s{seed}_G{G:g}{tag}.json", "w"))
     return f"{variant} h={h} s={seed}{tag}: m={out['m']} substeps={st.substeps} cpu={out['cpu']:.0f}s " \
@@ -431,7 +454,7 @@ if __name__ == "__main__":
     elif sys.argv[1] == "seeds":  # extra meshes, same settings as run: seeds levine,naive 1,2 [h ...]
         jobs = [((v, h, s, 5.0),) for v in sys.argv[2].split(",") for s in map(int, sys.argv[3].split(","))
                 for h in ([float(x) for x in sys.argv[4:]] or HS)]
-        jobs = [j for j in jobs if not (RES / "e3x_{}_h{:g}_s{}_G{:g}.json".format(*j[0])).exists()]  # never overwrite
+        jobs = [j for j in jobs if not (OUT / "e3x_{}_h{:g}_s{}_G{:g}.json".format(*j[0])).exists()]  # never overwrite
         jobs.sort(key=lambda j: j[0][1])  # finest first: longest runs start early
         with Pool(max(1, min(WORKERS, len(jobs)))) as p:
             for msg in p.imap_unordered(_run, jobs):
@@ -454,6 +477,10 @@ if __name__ == "__main__":
         with Pool(min(WORKERS, len(jobs))) as p:
             for msg in p.imap_unordered(_run, jobs):
                 print(msg, flush=True)
+    elif sys.argv[1] == "iters":  # cb at the verification substep with n sweeps per substep: iters n h seed
+        OUT = RES / "e3x_iters"
+        n, h, sd = int(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4])
+        print(run(("cb", h, sd, 5.0), tag=f"_it{n}", n_iter=n), flush=True)
     elif sys.argv[1] == "plot":  # figure only, from the stored runs
         report(write=False)
     else:

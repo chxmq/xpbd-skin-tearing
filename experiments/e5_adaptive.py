@@ -13,6 +13,9 @@ material edge exceeds h_target; refine after each converged solve and re-solve u
 only then update damage. Children inherit all per-element arrays (P1 field reproduced exactly).
 Reported: peak force, damage dissipation, crack path vs the fine reference, element count, wall time,
 splits of already-damaged elements, misses (onset in an element still larger than h_target).
+E5_MESH=lattice: uniform 0.4 mm and adaptive r_ref = 0.9 (from 1.2 mm) on uniform right-triangle grids
+(sim.mesh.lattice_points, spacing h) rotated by 0, 30 and 60 deg about the notch apex instead of the jittered meshes;
+writes and reports results/e5_mesh_rotation/e5_<tag>_r<rotation>.json.
 Usage: python experiments/e5_adaptive.py run | report
 """
 import os, sys, json, time
@@ -41,6 +44,9 @@ H_TARGET = 0.4  # < 0.8 h_crit; matches the uniform reference sequence
 STAG_CAP = 80
 HOLD = os.environ.get("E5_HOLD", "1") != "0"   # hold the clamps while the staggered loop is at its cap
 OUT = RES if HOLD else RES / "no_hold"         # E5_HOLD=0: comparison runs without holding
+LATTICE = os.environ.get("E5_MESH") == "lattice"
+if LATTICE:
+    OUT = OUT / "e5_mesh_rotation"
 SNAPS = None  # experiments/demo.py sets a list to record every solver iteration; None in normal runs
 DAMAGE_ARRAYS = ("d_f", "on_f", "mode", "E_on", "s_on", "Y0", "Es", "chi", "h", "oversized", "alive", "zone", "e0_scale",
                  "D_f", "off_f")  # D_f, off_f: R1 state (per unit volume, so children copy it)
@@ -49,7 +55,8 @@ DAMAGE_ARRAYS = ("d_f", "on_f", "mode", "E_on", "s_on", "Y0", "Es", "chi", "h", 
 def run(job):
     tag, h_base, h_target, r_ref = job[:4]
     seed = job[4] if len(job) > 4 else 0
-    X, T = sent(L, W, A0, h=h_base, band=L, seed=seed, tip_radius=RTIP)  # band = L: uniform size
+    rot = job[5] if len(job) > 5 else None   # lattice rotation (deg); None = jittered mesh of this seed
+    X, T = sent(L, W, A0, h=h_base, band=L, seed=seed, tip_radius=RTIP, lattice=rot)  # band = L: uniform size
     A = fibre_dirs(np.deg2rad(PHI), GOH_SKIN["gamma"], len(T))
     c = X[T].mean(1)
     zone = (c[:, 0] > 3.0) & (c[:, 0] < L - 3.0)
@@ -133,8 +140,10 @@ def run(job):
     out = dict(tag=tag, seed=seed, h_base=h_base, h_target=h_target, r_ref=r_ref, rows=rows, stats=st,
                dead_xy=cc[~dmg.alive].tolist(), oversized=int(dmg.oversized.sum()), wall=time.time() - t0,
                cpu=time.process_time() - c0)
+    if rot is not None:
+        out["rot"] = rot
     OUT.mkdir(exist_ok=True)
-    json.dump(out, open(OUT / (f"e5_{tag}.json" if seed == 0 else f"e5_{tag}_s{seed}.json"), "w"))
+    json.dump(out, open(OUT / (f"e5_{tag}_r{rot}.json" if rot is not None else f"e5_{tag}.json" if seed == 0 else f"e5_{tag}_s{seed}.json"), "w"))
     return f"{tag}: m_final={len(T)} wall={time.time() - t0:.0f}s stats={st}"
 
 
@@ -142,7 +151,7 @@ def report():
     import glob
     ref = RES / "e5_uniform0.3.json"
     path_ref = np.array(json.load(open(ref))["dead_xy"]) if ref.exists() else None
-    for p in sorted(glob.glob(str(RES / "e5_*.json"))):
+    for p in sorted(glob.glob(str((OUT if LATTICE else RES) / "e5_*.json"))):
         if "summary" in p:
             continue
         r = json.load(open(p)); R = r["rows"]
@@ -175,6 +184,10 @@ if __name__ == "__main__":
                    [(f"adapt_r{r:g}", 1.2, H_TARGET, r, sd) for r in (0.6, 0.7, 0.8) for sd in range(3)] + [("adapt_r0.9", 1.2, H_TARGET, 0.9, sd) for sd in range(10)]
             jobs = [j for j in jobs if not (OUT / (f"e5_{j[0]}.json" if j[4] == 0 else f"e5_{j[0]}_s{j[4]}.json")).exists()]
             jobs.sort(key=lambda j: j[1] if j[2] is None else 9)   # longest (finest uniform) first
+        if LATTICE:  # one deterministic mesh per rotation; uniform (longest) first
+            jobs = [(t, hb, ht, rr, 0, rot) for t, hb, ht, rr in [("uniform0.4", 0.4, None, None), ("adapt_r0.9", 1.2, H_TARGET, 0.9)]
+                    for rot in (0, 30, 60)]
+            jobs = [j for j in jobs if not (OUT / f"e5_{j[0]}_r{j[5]}.json").exists()]
         with Pool(int(os.environ.get("E5_PROCS", "5"))) as p:
             for msg in p.imap_unordered(run, jobs):
                 print(msg, flush=True)

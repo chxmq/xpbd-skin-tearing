@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from sim.mesh import _signed_area, sent
+from sim.mesh import _signed_area, sent, trouser
 
 L, W, A, NW, H = 30.0, 15.0, 4.5, 0.3, 0.45
 XC, TIP = L / 2, -W / 2 + A
@@ -40,3 +40,16 @@ def test_lattice_interior_is_the_rotated_grid(rot):
     ang = np.degrees(np.arctan2(d[:, 1], d[:, 0])) % 180
     dev = np.abs((ang[:, None] - (rot + np.array([0, 45, 90]))[None] + 90) % 180 - 90).min(1)
     assert dev.max() < 0.5
+
+
+@pytest.mark.parametrize("rot", [0, 30, 60])
+def test_lattice_trouser_and_blunt_notch_conform(rot):
+    X, T = trouser(40.0, 5.0, 8.0, h=0.4, band=1.5, lattice=rot)   # E3 strip
+    a = _signed_area(X, T)
+    assert (a > 0).all() and abs(a.sum() - (40.0 * 5.0 - 0.3 * 8.0)) < 1e-6
+    edges(T)
+    ref = _signed_area(*sent(L, W, A, h=0.4, band=L, tip_radius=0.75)).sum()   # E5 blunt notch, jittered outline
+    X, T = sent(L, W, A, h=0.4, band=L, tip_radius=0.75, lattice=rot)
+    a = _signed_area(X, T)
+    assert (a > 0).all() and abs(a.sum() - ref) < 1e-6
+    edges(T)

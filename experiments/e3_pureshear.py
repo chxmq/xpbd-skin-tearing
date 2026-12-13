@@ -12,6 +12,15 @@ budget erosion, sim/damage.py).
 Usage: python experiments/e3_pureshear.py run [variant ...] [h ...] | report
 Env: E3_STAG_CAP (staggered-loop cap, default 80; other values write results/cap_study/*_cap<N>.json),
 E3_SEED0=1 (seed 0 only), E3_G, E3_PROCS, E3_HOLD, E3_BETA. Each run JSON stores its wall and CPU time (s).
+E3_MESH=lattice: the same runs on uniform right-triangle grids (sim.mesh.lattice_points, spacing h) rotated by 0, 30 and
+60 deg about the notch tip (0 = one edge family along the crack line) instead of the jittered meshes; default variants
+cb and naive; writes and reports results/e3_mesh_rotation/e3_ps_<variant>_h<h>_r<rotation>_G<G>.json.
+E3_LAT_OFFSETS=1,2,3 (with E3_MESH=lattice): the grid shifted by offset k = lattice_offset(k) cell vectors relative to
+the notch tip; writes results/e3_mesh_rotation/offsets/e3_ps_<variant>_h<h>_r<rotation>_o<k>_G<G>.json.
+E3_SEEDS=3,4,...: jittered meshes of these seeds instead of 0, 1, 2; writes results/e3_extra_seeds/.
+E3_ONSET=e2: E0/c0 of the corrected E2 fit (results/e2_calibration.json, goh_Middle, selected model) instead of
+ONSET_E3_E6, for this script and every script that takes E0/C0 from it; writes below results/e3_onset_fm/ (e3_xpbd.py:
+xpbd/, e3_fem.py: fem/, e3_tracking.py: e3_tracking/; e4_tracking.py with E4_ONSET=e2: e4_tracking/).
 """
 import os, sys, json, time
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
@@ -30,6 +39,10 @@ from sim.damage import Damage, DamageParams, psi_f_of_E, ONSET_E3_E6
 
 RES = ROOT / "results"
 E0, C0 = ONSET_E3_E6["E0"], ONSET_E3_E6["c0"]
+ONSET_E2 = os.environ.get("E3_ONSET") == "e2"
+if ONSET_E2:
+    _s = json.load(open(RES / "e2_calibration.json"))["goh_Middle"]
+    E0, C0 = _s["fits"][_s["selected"]]["E0"], _s["fits"][_s["selected"]]["c0"]
 H_REF = 0.4
 BETA = float(os.environ.get("E3_BETA", "1.0"))  # crack-band thickness factor for variants ending in 'b'
 BAND = 1.0   # half-width of the damage band around the notch line
@@ -49,6 +62,23 @@ OUT = RES if HOLD else RES / "no_hold"         # E3_HOLD=0: comparison runs with
 TAG = ""
 if STAG_CAP != 80:   # iteration-cap convergence study
     OUT, TAG = OUT / "cap_study", f"_cap{STAG_CAP}"
+if ONSET_E2:
+    OUT = OUT / "e3_onset_fm"
+LATTICE = os.environ.get("E3_MESH") == "lattice"
+ROTS = (0, 30, 60)
+OFFSETS = tuple(int(k) for k in os.environ.get("E3_LAT_OFFSETS", "").split(",") if k)
+SEEDS = tuple(int(k) for k in os.environ.get("E3_SEEDS", "").split(",") if k)
+if LATTICE:
+    OUT = OUT / "e3_mesh_rotation" / ("offsets" if OFFSETS else "")
+elif SEEDS:
+    OUT = OUT / "e3_extra_seeds"
+
+
+def lattice_offset(k):
+    """Offset k >= 1 of the lattice origin from the notch tip, in cell vectors (e1, e2) of sim.mesh.lattice_points:
+    ((k - 1) % 3 + 0.5) / 3 along e1 (across the crack line at rotation 0; strata of a cell in turn) and a uniform
+    random fraction along e2 (seeded by k). k = 0: no offset."""
+    return (0.0, 0.0) if k == 0 else (((k - 1) % 3 + 0.5) / 3, float(np.random.default_rng(k).uniform()))
 
 
 def lam_c(G, h0=H0):
@@ -56,9 +86,11 @@ def lam_c(G, h0=H0):
 
 
 def run(job):
-    variant, h, seed, G = job
+    variant, h, seed, G = job[:4]
+    rot = job[4] if len(job) > 4 else None   # lattice rotation (deg); None = jittered mesh of this seed
+    k = job[5] if len(job) > 5 else None     # lattice offset index (lattice_offset); None = no offset
     t_wall, t_cpu = time.perf_counter(), time.process_time()
-    X, T = trouser(L, H0, A0, h=h, band=1.5, seed=seed)
+    X, T = trouser(L, H0, A0, h=h, band=1.5, seed=seed, lattice=rot, lattice_offset=None if k is None else lattice_offset(k))
     m = len(T)
     A = fibre_dirs(LANGER, GOH_SKIN["gamma"], m)
     qs = QS(X, T, A, GOH_SKIN)
@@ -120,9 +152,20 @@ def run(job):
                area_dead=qs.area[~dmg.alive].tolist(), Df_dead=dmg.D_f[~dmg.alive].tolist(),
                g_dead=(dmg.Y0 + dmg.s_on * dmg.Es)[~dmg.alive].tolist(),
                off_alive_xy=c[dmg.alive & dmg.off_f.any(1)].tolist())
+    if rot is not None:
+        out["rot"] = rot
+    if k is not None:
+        out.update(offset_k=k, offset=lattice_offset(k))
+    if ONSET_E2:
+        out.update(E0=E0, c0=C0)
     OUT.mkdir(parents=True, exist_ok=True)
-    json.dump(out, open(OUT / f"e3_ps_{variant}_h{h:g}_s{seed}_G{G:g}{TAG}.json", "w"))
-    return f"{variant} h={h} s={seed} G={G}: m={m} steps={len(rows)}"
+    json.dump(out, open(OUT / name(variant, h, seed, G, rot, k), "w"))
+    return f"{variant} h={h} s={seed} r={rot} G={G}: m={m} steps={len(rows)}"
+
+
+def name(variant, h, seed, G, rot=None, k=None):
+    mesh = f"s{seed}" if rot is None else f"r{rot}" + ("" if k is None else f"_o{k}")
+    return f"e3_ps_{variant}_h{h:g}_{mesh}_G{G:g}{TAG}.json"
 
 
 def summarise(r):
@@ -146,16 +189,17 @@ def summarise(r):
 def report():
     import glob
     out = {}
-    for p in sorted(q for q in glob.glob(str(RES / "e3_ps_*.json")) if "summary" not in q):
+    src = OUT if LATTICE else RES
+    for p in sorted(q for q in glob.glob(str(src / "e3_ps_*.json")) if "summary" not in q):
         r = json.load(open(p)); s = summarise(r)
         key = Path(p).stem[6:]
         if s is None:
             print(key, "crack did not run"); continue
-        s.update(variant=r["variant"], h=r["h"], seed=r["seed"], G=r["G"], m=r["m"], oversized=r["oversized"])
+        s.update(variant=r["variant"], h=r["h"], seed=r["seed"], G=r["G"], m=r["m"], oversized=r["oversized"], rot=r.get("rot"))
         out[key] = s
         print(f"{key:24s} m={r['m']:6d} lam_run={s['lam_run']:.4f} (theory {s['lam_c']:.4f})  G_meas/G={s['G_meas']/r['G']:.3f}  "
               f"G_dmg/G={s['G_dmg']/r['G']:.3f}  G_tot/G={s['G_tot']/r['G']:.3f}  G_end/G={s['G_end']/r['G']:.3f}  oversized={r['oversized']}")
-    json.dump(out, open(RES / "e3_ps_summary.json", "w"), indent=1)
+    json.dump(out, open(src / "e3_ps_summary.json", "w"), indent=1)
 
 
 if __name__ == "__main__":
@@ -163,10 +207,14 @@ if __name__ == "__main__":
         args = sys.argv[2:]
         variants = [a for a in args if not a[0].isdigit()] or ["cb", "local", "naive", "levine"]
         hs = [float(a) for a in args if a[0].isdigit()] or [0.6, 0.4, 0.2]
-        seeds = (0,) if os.environ.get("E3_SEED0") else (0, 1, 2)
+        seeds = (0,) if os.environ.get("E3_SEED0") else SEEDS or (0, 1, 2)
         Gj = float(os.environ.get("E3_G", "5"))
         jobs = [(v, h, s, Gj) for h in hs for v in variants for s in seeds
                 if not (OUT / f"e3_ps_{v}_h{h:g}_s{s}_G{Gj:g}{TAG}.json").exists()]
+        if LATTICE:  # one deterministic mesh per rotation and size; finest first (longest runs)
+            variants = [a for a in args if not a[0].isdigit()] or ["cb", "naive"]
+            jobs = [(v, h, 0, Gj, r) + ((k,) if OFFSETS else ()) for h in sorted(hs) for v in variants for r in ROTS
+                    for k in OFFSETS or (None,) if not (OUT / name(v, h, 0, Gj, r, k)).exists()]
         with Pool(min(int(os.environ.get("E3_PROCS", "6")), max(len(jobs), 1))) as p:
             for msg in p.imap_unordered(run, jobs):
                 print(msg, flush=True)

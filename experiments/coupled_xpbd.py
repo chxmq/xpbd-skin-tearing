@@ -257,7 +257,7 @@ def report(stage):
             s = stored.get((q["variant"], q["h"], q["seed"]))
             if q["solver"] == "coupled" and s:
                 both.append({**s, "solver": "scalar (stored)"})
-        L += ["## E3x per run", "", "Gc = G_end/G (paper metric); Gdmg = G_dmg/G (tip in 11-32 mm); band = eroded area "
+        L += ["## E3x per run", "", "Gc = G_end/G (headline metric); Gdmg = G_dmg/G (tip in 11-32 mm); band = eroded area "
               "per crack length in the window (mm, and in element sizes h); v = crack speed between the first rows with "
               "the tip past 11 and 32 mm (m/s); lam20 = stretch when the tip passes 20 mm; resid = (W_ext - U - K - D - "
               "eroded)/W_ext at the end; K = K/W_ext at the end; tore = tip past 32 mm with Gdmg measured; cpu/wall "
@@ -292,6 +292,8 @@ def report(stage):
 
 
 if __name__ == "__main__":
+    if os.environ.get("E3_ONSET") == "e2":  # writes under the names of the ONSET_E3_E6 runs
+        sys.exit("coupled_xpbd.py runs the ONSET_E3_E6 parameters; unset E3_ONSET")
     if sys.argv[1] == "jobs":
         print("\n".join(jobs(sys.argv[2])))
     elif sys.argv[1] == "one":

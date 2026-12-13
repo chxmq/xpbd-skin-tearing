@@ -416,6 +416,8 @@ def factorial():
 
 
 if __name__ == "__main__":
+    if PS.ONSET_E2:   # one() writes into results/e3_remedies/ under the names of the ONSET_E3_E6 runs
+        sys.exit("e3_remedies.py runs and reports the ONSET_E3_E6 runs; unset E3_ONSET")
     if sys.argv[1] == "jobs":
         for j in jobs(*sys.argv[2:4]):
             print(*j)

@@ -90,7 +90,7 @@
 
 ## E3x per run
 
-Gc = G_end/G (paper metric); Gdmg = G_dmg/G (tip in 11-32 mm); band = eroded area per crack length in the window (mm, and in element sizes h); v = crack speed between the first rows with the tip past 11 and 32 mm (m/s); lam20 = stretch when the tip passes 20 mm; resid = (W_ext - U - K - D - eroded)/W_ext at the end; K = K/W_ext at the end; tore = tip past 32 mm with Gdmg measured; cpu/wall in s.
+Gc = G_end/G (headline metric); Gdmg = G_dmg/G (tip in 11-32 mm); band = eroded area per crack length in the window (mm, and in element sizes h); v = crack speed between the first rows with the tip past 11 and 32 mm (m/s); lam20 = stretch when the tip passes 20 mm; resid = (W_ext - U - K - D - eroded)/W_ext at the end; K = K/W_ext at the end; tore = tip past 32 mm with Gdmg measured; cpu/wall in s.
 
 | variant | h | seed | solver | Gc | Gdmg | band_mm | band_h | v | lam20 | resid | K | tip | tore | inverted | cpu | wall |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|

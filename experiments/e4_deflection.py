@@ -1,10 +1,10 @@
-"""E4: fibre-guided crack deflection (free crack path), quasi-static Newton.
+"""E4: crack deflection against the Langer angle (free crack path), quasi-static Newton.
 
 Single-edge-notch tension: 30 x 15 mm, load along x, slit from y = -7.5 to -3 at x = 15. Langer line at
 angle phi from the load axis (fibres at phi +/- 41 deg). Damage allowed everywhere outside the grips.
 Deflection = angle between the crack path (line fit through eroded-element centroids, material frame)
 and the straight path (+y), positive toward +x. Controls: isotropic fibre term (kappa = 1/3) and
-three random meshes per angle (paths should not follow mesh lines).
+three jittered meshes per angle.
 E4_ONSET=e2: check runs with E0/c0 of the corrected E2 fit (results/e2_calibration.json, goh_Middle, selected
 model) instead of ONSET_E3_E6; reads and writes results/e4_onset_check/.
 E4_MESH=lattice: the same runs on uniform right-triangle grids (sim.mesh.lattice_points, spacing h) rotated by

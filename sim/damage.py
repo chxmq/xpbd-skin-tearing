@@ -25,6 +25,9 @@ that is slack keeps the element (its residual budget can still be spent on reloa
 keeps it too (intact fibres bridge the crack). Inverted elements (J <= 0) are never updated, as before.
 R2 (tau_c > 0), bounded damage rate (delay-damage type): d may grow by at most dt / tau_c per update, dt the physical
 time since the last update (XPBD substep). Combined with dd_max by the smaller of the two caps.
+Crack tracking (Damage.tracker, a sim.crack_tracking.CrackTracker; None = off): only elements on the tracked path may
+start to damage, and their crack normal for h is the path normal instead of the max principal stretch direction; with
+its ring trigger, an element the crack enters starts at once from its current strain (as the inter-fibre route).
 """
 from dataclasses import dataclass
 import numpy as np
@@ -85,6 +88,7 @@ class Damage:
         self.off_f = np.zeros((m, 2), bool)    # family removed because its budget was spent (R1)
         self.dissipated = 0.0   # N*mm per unit thickness
         self.eroded = 0.0       # stored energy deleted with eroded elements
+        self.tracker = None     # optional crack tracker (sim/crack_tracking.py); None = off
 
     # kept for callers that report these
     @property
@@ -113,13 +117,17 @@ class Damage:
         I1 = np.einsum("mii->m", C) + 1.0 / J**2
         live = self.alive & (J > 0)
         can = live & self.zone
+        if self.tracker is not None:  # grows the tracked path; elements off it stay elastic
+            can = can & self.tracker.advance(self, F, E, I1, area, can)
 
         rupt = can[:, None] & (E >= pd.E0 * self.e0_scale[:, None])
         inter = (can & (I1 - 3.0 >= pd.c0 * self.e0_scale))[:, None] & (E > 0)
+        if self.tracker is not None:  # an element the tracked crack just entered starts like the inter-fibre route
+            inter |= (can & self.tracker.entered)[:, None] & (E > 0)
         new = ~self.on_f & (rupt | inter)
         if new.any():
             el = np.nonzero(new.any(1))[0]
-            n = np.linalg.eigh(C[el])[1][:, :, 1]          # max principal stretch direction
+            n = np.linalg.eigh(C[el])[1][:, :, 1] if self.tracker is None else self.tracker.normal[el]  # max principal stretch direction, or the tracked normal
             h_el = projected_width(self.X, self.T[el], n)
             hm = np.full(len(self.T), np.nan); hm[el] = h_el
             for i in range(2):

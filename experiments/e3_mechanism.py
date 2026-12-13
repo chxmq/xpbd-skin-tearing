@@ -249,6 +249,8 @@ def table(title, rows, cols):
 
 
 def main():
+    if PS.ONSET_E2:   # delivered() uses PS.E0/PS.C0; the stored summaries belong to the ONSET_E3_E6 runs
+        sys.exit("e3_mechanism.py summarises the ONSET_E3_E6 runs; unset E3_ONSET")
     files = sorted(RES.glob("e3_ps_*_G*.json"))
     plain = [r for r in (e3_run(p) for p in files) if r]
     single = [delivered(G, h) for G, h in sorted({(r["G"], r["h"]) for r in plain})]

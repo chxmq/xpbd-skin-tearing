@@ -1,0 +1,22 @@
+{
+"crack band, seeds 0-2": {"runs": 9, "distinct": 9, "max_dev_pct": -2.180211277744304, "mean_dev_pct": -1.2144135374606853, "max_dev_run": "results/e3_ps_cb_h0.6_s2_G5.json"},
+"crack band, seeds 3-9": {"runs": 21, "distinct": 21, "max_dev_pct": -2.592279354165905, "mean_dev_pct": -0.7486575718168174, "max_dev_run": "results/e3_extra_seeds/e3_ps_cb_h0.6_s9_G5.json"},
+"crack band, G = 2, 10, 20 N/mm": {"runs": 9, "distinct": 9, "max_dev_pct": -2.1356632949190657, "mean_dev_pct": -1.140102530662727, "max_dev_run": "results/e3_ps_cb_h0.4_s0_G20.json"},
+"crack band, lattices": {"runs": 9, "distinct": 7, "max_dev_pct": -2.4049342927159323, "mean_dev_pct": -0.7262195523137339, "max_dev_run": "results/e3_mesh_rotation/e3_ps_cb_h0.4_r0_G5.json"},
+"crack band, lattice offsets": {"runs": 27, "distinct": 27, "max_dev_pct": -2.0890281810736155, "mean_dev_pct": -0.3970972629291753, "max_dev_run": "results/e3_mesh_rotation/offsets/e3_ps_cb_h0.4_r60_o1_G5.json"},
+"crack band, stress-based tracking": {"runs": 26, "distinct": 24, "max_dev_pct": -2.213391162583378, "mean_dev_pct": -0.9019541704199163, "max_dev_run": "results/e3_tracking/zone/e3t_cb_h0.4_s2_G5.json"},
+"erosion at onset, energy threshold, local damage": {"runs": 27, "distinct": 27, "max_dev_pct": -3.4359234568088204, "mean_dev_pct": -1.8958591618224516, "max_dev_run": "results/e3_ps_levine_h0.4_s1_G5.json"},
+"erosion at onset, lattices": {"runs": 9, "distinct": 7, "max_dev_pct": -2.553235266529741, "mean_dev_pct": -1.7992874456152244, "max_dev_run": "results/e3_mesh_rotation/e3_ps_naive_h0.4_r0_G5.json"},
+"E3_ONSET=e2, jittered meshes": {"runs": 9, "distinct": 9, "max_dev_pct": -2.0307038919610276, "mean_dev_pct": -0.31539788567414884, "max_dev_run": "results/e3_onset_fm/e3_ps_cb_h0.6_s2_G18.3175.json"},
+"E3_ONSET=e2, lattices": {"runs": 9, "distinct": 6, "max_dev_pct": 0.48241271827282883, "mean_dev_pct": -0.04936092791995583, "max_dev_run": "results/e3_onset_fm/e3_mesh_rotation/e3_ps_cb_h0.6_r60_G18.3175.json"},
+"E3_ONSET=e2, stress-based tracking": {"runs": 18, "distinct": 16, "max_dev_pct": -1.6493589990741908, "mean_dev_pct": -0.3102729635972732, "max_dev_run": "results/e3_onset_fm/e3_tracking/e3t_cb_h0.6_r60_G18.3175.json"},
+"scalar crack band, jittered meshes": {"runs": 50, "distinct": 50, "max_dev_pct": -1.9933741840421182, "mean_dev_pct": -0.5930050572019351, "max_dev_run": "results/e3_scalar/scalar/e3_ps_scalar_h0.6_s8_G5.json"},
+"scalar crack band, lattices": {"runs": 39, "distinct": 36, "max_dev_pct": -1.6793558324451507, "mean_dev_pct": -0.6876434374149597, "max_dev_run": "results/e3_scalar/scalar/lattice/e3_ps_scalar_h0.6_r0_o2_G5.json"},
+"one-variable crack band": {"runs": 9, "distinct": 9, "max_dev_pct": -1.0584922053424761, "mean_dev_pct": -0.3564210901850921, "max_dev_run": "results/e3_ablation/one/e3q_cb_h0.6_s2_G5.json"},
+"energy-triggered path tracking, radius 3h": {"runs": 36, "distinct": 31, "max_dev_pct": -2.4628253142804035, "mean_dev_pct": -1.1149722716231025, "max_dev_run": "results/pathband/e3/e3pb_h0.6_r30_q2_G5.json"},
+"energy-triggered path tracking, fixed radius": {"runs": 108, "distinct": 81, "max_dev_pct": -3.2613935943170413, "mean_dev_pct": -0.8790979477585976, "max_dev_run": "results/pathband_v2/e3/rad1.2/e3pb_h0.6_r30_q2_G5.json"},
+"cbr1 (no early erosion), jittered meshes": {"runs": 40, "distinct": 40, "max_dev_pct": -3.8131019117979004, "mean_dev_pct": -1.434573443906594, "max_dev_run": "results/e3_scalar/cbr1/e3_ps_cbr1_h0.6_s4_G5.json"},
+"cbr1 (no early erosion), lattices": {"runs": 6, "distinct": 4, "max_dev_pct": -6.835606221578361, "mean_dev_pct": -4.52045065532667, "max_dev_run": "results/e3_scalar/cbr1/lattice/e3_ps_cbr1_h0.4_r30_G5.json"},
+"all": {"runs": 461, "distinct": 413, "max_dev_pct": -6.835606221578361, "mean_dev_pct": -0.9324354990467701, "max_dev_run": "results/e3_scalar/cbr1/lattice/e3_ps_cbr1_h0.4_r30_G5.json"},
+"all except cbr1": {"runs": 415, "distinct": 369, "max_dev_pct": -3.4359234568088204, "mean_dev_pct": -0.8391087282621832, "max_dev_run": "results/e3_ps_levine_h0.4_s1_G5.json"}
+}
